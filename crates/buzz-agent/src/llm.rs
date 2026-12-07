@@ -59,10 +59,46 @@ pub struct Llm {
 /// network/reachability problem, not a slow generation.
 const LLM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// `User-Agent` sent on every LLM request. reqwest sends no User-Agent by
+/// default, so OpenAI-compatible providers that identify clients by product
+/// token saw buzz-agent as an anonymous caller. The version is the crate
+/// version, matching the `agentInfo` reported over ACP.
+const LLM_USER_AGENT: &str = concat!("buzz-agent/", env!("CARGO_PKG_VERSION"));
+
+/// Maximum number of same-origin redirects an LLM request may follow.
+///
+/// Custom OpenAI-compatible gateways may answer with a same-origin 307/308
+/// (preserving POST method and body). Off-origin redirects are always stopped
+/// so `x-api-key` and `Authorization` headers are never forwarded to another
+/// host, port, or scheme.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
+
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_SAME_ORIGIN_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let Some(origin_url) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        if attempt.url().origin() == origin_url.origin() {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 impl Llm {
     pub fn new(cfg: &Config) -> Result<Self, AgentError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "deliberately omits client-level timeout so slow-model per-request timeouts are not floored"
+        )]
         let http = Client::builder()
+            .user_agent(LLM_USER_AGENT)
             .connect_timeout(LLM_CONNECT_TIMEOUT)
+            .redirect(same_origin_redirect_policy())
             // No client-level read_timeout: we apply a per-request total
             // timeout via RequestBuilder::timeout() so that escalated budgets
             // on slow models are not silently floored by a fixed client-level
@@ -2654,6 +2690,7 @@ mod tests {
     struct CapturedHttpRequest {
         method: String,
         path: String,
+        user_agent: Option<String>,
         body: Option<Value>,
     }
 
@@ -2728,6 +2765,11 @@ mod tests {
                         Ok(read) => bytes.extend_from_slice(&chunk[..read]),
                     }
                 }
+                let user_agent = header_text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("user-agent")
+                        .then(|| value.trim().to_string())
+                });
                 let mut request_line = header_text.lines().next().unwrap_or_default().split(' ');
                 let method = request_line.next().unwrap_or_default().to_string();
                 let path = request_line.next().unwrap_or_default().to_string();
@@ -2736,10 +2778,12 @@ mod tests {
                 } else {
                     serde_json::from_slice(&bytes[header_end..header_end + content_length]).ok()
                 };
-                captured_for_server
-                    .lock()
-                    .await
-                    .push(CapturedHttpRequest { method, path, body });
+                captured_for_server.lock().await.push(CapturedHttpRequest {
+                    method,
+                    path,
+                    user_agent,
+                    body,
+                });
 
                 let response = responses.lock().await.pop_front().unwrap_or_else(|| {
                     StubHttpResponse::error(500, "stub response sequence exhausted")
@@ -2798,6 +2842,23 @@ mod tests {
             .filter(|request| request.method == "POST")
             .filter_map(|request| request.body.as_ref()?.get("model")?.as_str())
             .collect()
+    }
+
+    /// Every LLM request identifies the client to the provider via the
+    /// first User-Agent product token.
+    #[tokio::test]
+    async fn llm_requests_carry_buzz_agent_user_agent() {
+        let (base_url, captured) =
+            spawn_sequence_stub(vec![StubHttpResponse::ok(chat_response("ok"))]).await;
+        let mut config = cfg(Provider::OpenAi);
+        config.base_url = base_url;
+        let llm = Llm::new(&config).unwrap();
+
+        complete_model(&llm, &config, "gpt-test").await.unwrap();
+        let requests = captured.lock().await;
+        let expected = format!("buzz-agent/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].user_agent.as_deref(), Some(expected.as_str()));
     }
 
     /// An explicit model is sent verbatim and never rewritten to something
@@ -8013,5 +8074,145 @@ mod tests {
             1,
             "exactly one refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn llm_client_follows_same_origin_307_and_blocks_off_origin_307() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((name, val)) = line.split_once(':') {
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    content_len = val.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        let off_origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_origin_addr = off_origin_listener.local_addr().unwrap();
+        let off_origin_hits = Arc::new(AtomicUsize::new(0));
+        let off_origin_hits_task = Arc::clone(&off_origin_hits);
+        let off_origin_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = off_origin_listener.accept().await {
+                off_origin_hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let captured_target = Arc::new(Mutex::new(None::<String>));
+        let captured_target_task = Arc::clone(&captured_target);
+        let primary_task = tokio::spawn(async move {
+            // 3 requests expected:
+            // 1) POST /same-origin -> 307 Location: /target
+            // 2) POST /target -> 200 OK
+            // 3) POST /off-origin -> 307 Location: http://<off_origin_addr>/steal
+            for _ in 0..3 {
+                let (mut stream, _) = primary_listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                let first_line = req.lines().next().unwrap_or_default();
+                if first_line.starts_with("POST /same-origin ") {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else if first_line.starts_with("POST /target ") {
+                    *captured_target_task.lock().await = Some(req);
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        )
+                        .await
+                        .unwrap();
+                } else if first_line.starts_with("POST /off-origin ") {
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{off_origin_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let llm = Llm::new(&cfg(Provider::OpenAi)).expect("Llm::new must succeed");
+
+        // Same-origin 307 is followed with POST method, body, and x-api-key preserved.
+        let same_resp = llm
+            .http
+            .post(format!("http://{primary_addr}/same-origin"))
+            .header("x-api-key", "secret-token")
+            .body(r#"{"prompt":"hi"}"#)
+            .send()
+            .await
+            .expect("same-origin 307 should succeed");
+        assert_eq!(same_resp.status(), reqwest::StatusCode::OK);
+        let target_req = captured_target
+            .lock()
+            .await
+            .clone()
+            .expect("same-origin redirect target must be hit");
+        assert!(
+            target_req.contains(r#"{"prompt":"hi"}"#),
+            "POST body must survive 307 redirect: {target_req}"
+        );
+        assert!(
+            target_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: secret-token"),
+            "same-origin 307 must preserve x-api-key: {target_req}"
+        );
+
+        // Off-origin 307 is stopped so x-api-key is never sent to another origin.
+        let off_resp = llm
+            .http
+            .post(format!("http://{primary_addr}/off-origin"))
+            .header("x-api-key", "secret-token")
+            .body(r#"{"prompt":"hi"}"#)
+            .send()
+            .await
+            .expect("off-origin 307 should stop cleanly");
+        assert_eq!(off_resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            off_origin_hits.load(Ordering::SeqCst),
+            0,
+            "off-origin redirect target must never be contacted"
+        );
+
+        primary_task.await.unwrap();
+        off_origin_task.abort();
     }
 }

@@ -1,23 +1,27 @@
 //! Private deployment moderation API.
 //!
-//! Read routes are available in both auth modes (nip98, disabled).
-//! Mutation and staffing routes require an authenticated `nip98` principal
-//! (per-person, attributed to the resolved operator).
+//! Every route is a view (moderation read), act (mutation) or operator
+//! (`/operators`) route; see [`auth`] for the rule. In `nip98` mode every route
+//! needs a signed, rostered staff member. In `disabled` mode every moderation
+//! read is served to whoever can reach the relay, and act and operator routes
+//! answer 403.
 
 mod auth;
 mod direct;
 mod error;
+mod reads;
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use auth::{
-    admin_role_str, admin_source_str, authorize, require_mutation_principal, require_operator,
-    AdminRole, AdminSource,
+    admin_role_str, admin_source_str, authorize_read, authorize_write, AdminAccess, AdminRole,
+    AdminSource,
 };
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, Uri},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, patch, put},
@@ -37,12 +41,12 @@ pub(crate) fn is_admin_host(state: &crate::state::AppState, headers: &HeaderMap)
 /// [`auth::admin_api_origin`]). Re-exported so the NIP-11 builder can derive
 /// the advertised origin without reaching into the private `auth` module.
 pub(crate) use auth::admin_api_origin;
+pub(crate) use auth::{is_explicit_relay_operator, is_relay_operator};
 
 /// Build the deployment-admin routes.
 ///
-/// Read routes are available in all auth modes.
-/// Mutation routes (/reports/{id}/resolve, /feedback/{id}) and staffing routes
-/// (/operators) require an authenticated `nip98` principal.
+/// Moderation reads (GET) are served in both auth modes. Mutations and the
+/// staffing routes (/operators) require an authenticated `nip98` principal.
 pub fn router(state: Arc<crate::state::AppState>) -> Router {
     Router::new()
         .route("/probe", get(probe))
@@ -61,6 +65,10 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route("/operators", get(list_operators))
         .route("/operators/{pubkey}", put(upsert_operator))
         .route("/operators/{pubkey}", delete(delete_operator))
+        .route("/communities", get(reads::communities))
+        .route("/members/search", get(reads::search_members))
+        .route("/members/{pubkey}", get(reads::lookup_member))
+        .route("/events/{id}", get(reads::event_preview))
         .route("/members/restrictions", get(list_member_restrictions))
         .route("/members/{pubkey}/ban", delete(unban_member))
         .route("/members/{pubkey}/timeout", delete(untimeout_member))
@@ -116,12 +124,14 @@ struct ReportQuery {
     limit: Option<i64>,
 }
 
-fn limit(value: Option<i64>) -> Result<i64, ApiError> {
-    match value.unwrap_or(50) {
-        value @ 1..=200 => Ok(value),
+/// A page size: `default` when absent, otherwise 1 to `max`, else 400
+/// `invalid_limit`.
+fn limit(value: Option<i64>, default: i64, max: i64) -> Result<i64, ApiError> {
+    match value.unwrap_or(default) {
+        value if (1..=max).contains(&value) => Ok(value),
         _ => Err(ApiError::bad_request(
             "invalid_limit",
-            "limit must be between 1 and 200",
+            &format!("limit must be between 1 and {max}"),
         )),
     }
 }
@@ -157,27 +167,15 @@ struct ProbeResponse {
 
 async fn probe(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Json<ProbeResponse>, ApiError> {
-    let principal = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
-
-    let (auth_mode, role, source, can_act, can_staff) = match &state.config.admin {
-        Some(config) => match &config.auth {
-            crate::config::AdminAuth::Disabled => ("disabled", None, None, false, false),
-            crate::config::AdminAuth::Nip98 => {
-                // principal is Some in nip98 mode (authorize returns Ok(Some(_)))
-                let p = principal
-                    .as_ref()
-                    .expect("nip98 mode always resolves principal");
+    let (auth_mode, role, source, can_act, can_staff) =
+        match authorize_read(&state, &slot, &headers, &method, &uri).await? {
+            AdminAccess::NetworkTrusted => ("disabled", None, None, false, false),
+            AdminAccess::Staff(p) => {
                 let can_staff = p.role == AdminRole::Operator;
                 (
                     "nip98",
@@ -187,9 +185,7 @@ async fn probe(
                     can_staff,
                 )
             }
-        },
-        None => return Err(ApiError::not_found()),
-    };
+        };
 
     Ok(Json(ProbeResponse {
         status: "ok",
@@ -203,19 +199,13 @@ async fn probe(
 
 async fn reports(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     Query(query): Query<ReportQuery>,
 ) -> Result<Json<Vec<buzz_db::admin_moderation::AdminReport>>, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     validate(
         query.status.as_deref(),
         REPORT_STATUS_ALLOWLIST,
@@ -239,6 +229,7 @@ async fn reports(
     let items = state
         .db
         .admin_list_reports(
+            Scope::Fleet,
             query.community_id,
             effective_status,
             query.report_type.as_deref(),
@@ -246,7 +237,7 @@ async fn reports(
             query.after,
             query.before,
             None,
-            limit(query.limit)?,
+            limit(query.limit, 50, 200)?,
         )
         .await?;
     Ok(Json(items))
@@ -254,22 +245,16 @@ async fn reports(
 
 async fn report_detail(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<buzz_db::admin_moderation::AdminReportDetail>, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_report(id)
+        .admin_get_report(Scope::Fleet, id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -293,21 +278,15 @@ struct FeedbackSummary {
 
 async fn feedback(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Json<Vec<FeedbackSummary>>, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let items = state
         .db
-        .admin_list_feedback(100)
+        .admin_list_feedback(Scope::Fleet, 100)
         .await?
         .into_iter()
         .map(|item| {
@@ -329,22 +308,16 @@ async fn feedback(
 
 async fn feedback_detail(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<buzz_db::admin_moderation::AdminFeedback>, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_feedback(id)
+        .admin_get_feedback(Scope::Fleet, id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -352,26 +325,40 @@ async fn feedback_detail(
 
 async fn feedback_attachment(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     Path((id, sha256)): Path<(Uuid, String)>,
 ) -> Result<Response, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
-    if !is_sha256(&sha256) {
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
+    // The request's access line carries the attachment read.
+    let served = serve_feedback_attachment_checked(&state, &headers, id, &sha256).await;
+    if let Ok((_, community_id)) = &served {
+        slot.in_community(*community_id);
+        slot.detail(crate::access::Detail {
+            feedback_id: Some(id),
+            attachment_sha256: Some(sha256),
+            ..Default::default()
+        });
+    }
+    served.map(|(response, _)| response)
+}
+
+/// The attachment `sha256` of feedback `id`, and the community it was read from.
+async fn serve_feedback_attachment_checked(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+    sha256: &str,
+) -> Result<(Response, buzz_core::tenant::CommunityId), ApiError> {
+    if !is_sha256(sha256) {
         return Err(ApiError::not_found());
     }
 
     let feedback = state
         .db
-        .admin_get_feedback(id)
+        .admin_get_feedback(Scope::Fleet, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -384,14 +371,14 @@ async fn feedback_attachment(
         return Err(ApiError::not_found());
     };
 
-    if !feedback_references_hash(&feedback.tags, community_host, &sha256) {
+    if !feedback_references_hash(&feedback.tags, community_host, sha256) {
         return Err(ApiError::not_found());
     }
 
     // Resolve the tenant from server-owned feedback provenance, then assert the
     // resolved row still agrees with the feedback FK. Client input never names
     // a community, host, object key, extension, or upstream URL.
-    let tenant = crate::tenant::bind_community(&state.db, community_host)
+    let tenant = crate::tenant::bind_community(state, community_host)
         .await
         .map_err(|_| ApiError::not_found())?;
     if tenant.community().as_uuid() != &community_id {
@@ -404,19 +391,13 @@ async fn feedback_attachment(
         return Err(ApiError::not_found());
     }
 
-    let response = crate::api::media::serve_feedback_attachment(&state, &tenant, &sha256, &headers)
+    let response = crate::api::media::serve_feedback_attachment(state, &tenant, sha256, headers)
         .await
         .map_err(|error| match error {
             buzz_media::MediaError::NotFound => ApiError::not_found(),
             _ => ApiError::internal(),
         })?;
-    tracing::info!(
-        feedback_id = %feedback.id,
-        community_id = %community_id,
-        attachment_sha256 = %sha256,
-        "admin feedback attachment read"
-    );
-    Ok(response)
+    Ok((response, tenant.community()))
 }
 
 // ── Phase 2: Report resolution ────────────────────────────────────────────────
@@ -485,6 +466,8 @@ fn compute_timeout_until(secs: u64) -> Result<DateTime<Utc>, ApiError> {
 /// - delete/kick/ban/timeout: server-side enforcement state machine.
 async fn resolve_report(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(report_id): Path<Uuid>,
@@ -495,17 +478,9 @@ async fn resolve_report(
         resolve_report_with_enforcement, ResolutionError,
     };
 
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "POST",
-        Some(&body_bytes),
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .act(&slot)?;
 
     let body: ResolveReportBody = serde_json::from_slice(&body_bytes)
         .map_err(|_e| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
@@ -516,10 +491,11 @@ async fn resolve_report(
         return Err(ApiError::bad_request("invalid_action", "unknown action"));
     }
 
-    // Load report globally to derive target provenance.
+    // Load report globally to derive target provenance. Enforcement needs the
+    // real target author, so this read is unfiltered and never returned.
     let report_detail = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report_for_enforcement(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -552,7 +528,7 @@ async fn resolve_report(
     };
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
+    let tenant = crate::tenant::bind_community(&*state, &report_detail.report.community_host)
         .await
         .map_err(|_| ApiError::internal())?;
 
@@ -628,7 +604,7 @@ async fn resolve_report(
             if matches!(body.action.as_str(), "ban" | "timeout" | "kick")
                 && state
                     .db
-                    .get_action_by_request(tenant.community(), report_id, request_id)
+                    .get_action_by_request(Scope::Home(tenant.community()), report_id, request_id)
                     .await?
                     .is_none()
             {
@@ -675,7 +651,7 @@ async fn resolve_report(
             // single source of truth for the enforcement DTO.
             let detail = state
                 .db
-                .admin_get_report(report_id)
+                .admin_get_report(Scope::Fleet, report_id)
                 .await?
                 .ok_or_else(ApiError::internal)?;
 
@@ -713,6 +689,8 @@ struct ReopenReportBody {
 /// records a durable `reopen` audit row. `409` if the report is not terminal.
 async fn reopen_report(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(report_id): Path<Uuid>,
@@ -720,17 +698,9 @@ async fn reopen_report(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use buzz_db::relay_admin_actions::ReopenResult;
 
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "POST",
-        Some(&body_bytes),
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .act(&slot)?;
 
     let body: ReopenReportBody = serde_json::from_slice(&body_bytes)
         .map_err(|_| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
@@ -738,12 +708,12 @@ async fn reopen_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
+    let tenant = crate::tenant::bind_community(&*state, &report_detail.report.community_host)
         .await
         .map_err(|_| ApiError::internal())?;
 
@@ -753,7 +723,7 @@ async fn reopen_report(
     let result = state
         .db
         .reopen_report(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             report_id,
             body.request_id,
             &actor_pubkey,
@@ -799,22 +769,16 @@ struct CancelReportBody {
 /// `activeAction: null`.
 async fn cancel_report(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(report_id): Path<Uuid>,
     body_bytes: Bytes,
 ) -> Result<axum::http::Response<axum::body::Body>, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "POST",
-        Some(&body_bytes),
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .act(&slot)?;
 
     let body: CancelReportBody = serde_json::from_slice(&body_bytes)
         .map_err(|_| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
@@ -822,20 +786,20 @@ async fn cancel_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
+    let tenant = crate::tenant::bind_community(&*state, &report_detail.report.community_host)
         .await
         .map_err(|_| ApiError::internal())?;
 
     let cancelled = state
         .db
         .cancel_admin_action(
+            Scope::Home(tenant.community()),
             body.action_id,
-            tenant.community(),
             report_id,
             &principal.pubkey,
         )
@@ -852,7 +816,7 @@ async fn cancel_report(
     // only place the cancelled record surfaces.
     let record = state
         .db
-        .get_admin_action(body.action_id)
+        .get_admin_action(Scope::Fleet, body.action_id)
         .await?
         .ok_or_else(ApiError::internal)?;
     let dto = buzz_db::admin_moderation::AdminActionDto::from_record(&record);
@@ -875,22 +839,16 @@ async fn cancel_report(
 /// Update product_feedback status. Requires nip98 auth.
 async fn update_feedback_status(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     body_bytes: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "PATCH",
-        Some(&body_bytes),
-    )
-    .await?;
-
-    let _principal = require_mutation_principal(principal_opt)?;
+    let _principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .act(&slot)?;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -909,7 +867,10 @@ async fn update_feedback_status(
         ));
     }
 
-    let updated = state.db.update_feedback_status(id, &body.status).await?;
+    let updated = state
+        .db
+        .update_feedback_status(Scope::Fleet, id, &body.status)
+        .await?;
     if !updated {
         return Err(ApiError::not_found());
     }
@@ -937,21 +898,14 @@ struct OperatorEntry {
 /// Requires nip98 auth + Operator role.
 async fn list_operators(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Json<Vec<OperatorEntry>>, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
-    require_operator(&principal)?;
+    authorize_read(&state, &slot, &headers, &method, &uri)
+        .await?
+        .operator(&slot)?;
 
     let config = state
         .config
@@ -988,7 +942,7 @@ async fn list_operators(
     //    "db" to its sources rather than creating a duplicate. Matching against
     //    the accumulated entries — not just config — is what folds an owner
     //    whose pubkey also carries a DB row into a single combined-source entry.
-    let db_rows = state.db.list_relay_operators().await?;
+    let db_rows = state.db.list_relay_operators(Scope::Fleet).await?;
     for row in db_rows {
         let hex = hex::encode(&row.pubkey);
         if let Some(e) = entries.iter_mut().find(|e| e.pubkey == hex) {
@@ -1020,23 +974,16 @@ struct UpsertOperatorBody {
 /// Requires nip98 auth + Operator role.
 async fn upsert_operator(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
     body_bytes: Bytes,
 ) -> Result<Json<OperatorEntry>, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "PUT",
-        Some(&body_bytes),
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
-    require_operator(&principal)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .operator(&slot)?;
 
     // Canonicalize the path param once: validate it decodes to 32 bytes, then
     // lowercase it. Config-backed pubkeys are lowercased at parse, so the 409
@@ -1067,6 +1014,7 @@ async fn upsert_operator(
     state
         .db
         .upsert_relay_operator(
+            Scope::Fleet,
             &target_bytes,
             &body.role,
             &principal.pubkey,
@@ -1099,22 +1047,15 @@ async fn upsert_operator(
 /// Requires nip98 auth + Operator role.
 async fn delete_operator(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "DELETE",
-        None,
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
-    require_operator(&principal)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, None)
+        .await?
+        .operator(&slot)?;
 
     // Canonicalize the path param once (validate + lowercase) so the 409 check
     // and the DB delete use the same form config-backed pubkeys are stored in;
@@ -1132,6 +1073,7 @@ async fn delete_operator(
     let removed = state
         .db
         .remove_relay_operator(
+            Scope::Fleet,
             &target_bytes,
             &principal.pubkey,
             config_operator_exists(&state.config),
@@ -1244,7 +1186,7 @@ fn decode_cursor(token: &str) -> Result<(DateTime<Utc>, Vec<u8>), ApiError> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommunityQuery {
     community_host: String,
 }
@@ -1257,8 +1199,15 @@ async fn community_for_host(
     state: &crate::state::AppState,
     host: &str,
 ) -> Result<buzz_core::CommunityId, ApiError> {
-    match crate::tenant::bind_community(&state.db, host).await {
-        Ok(tenant) => Ok(tenant.community()),
+    Ok(tenant_for_host(state, host).await?.community())
+}
+
+async fn tenant_for_host(
+    state: &crate::state::AppState,
+    host: &str,
+) -> Result<buzz_core::TenantContext, ApiError> {
+    match crate::tenant::bind_community(state, host).await {
+        Ok(tenant) => Ok(tenant),
         Err(crate::tenant::BindError::UnmappedHost) => Err(ApiError::bad_request(
             "unknown_community_host",
             "no community is served at this host",
@@ -1294,27 +1243,21 @@ struct RestrictionsQuery {
 /// malformed. Returns 401 without a valid admin credential.
 async fn list_member_restrictions(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
     uri: Uri,
+    method: Method,
     headers: HeaderMap,
     Query(query): Query<RestrictionsQuery>,
 ) -> Result<Json<RestrictionsPage>, ApiError> {
-    authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "GET",
-        None,
-    )
-    .await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
 
-    let page_limit = limit(Some(query.limit.unwrap_or(200)))?;
+    let page_limit = limit(query.limit, 200, 200)?;
     let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
 
     let community = community_for_host(&state, &query.community_host).await?;
     let records = state
         .db
-        .list_community_restrictions_page(community, page_limit, cursor)
+        .list_community_restrictions_page(Scope::Home(community), page_limit, cursor)
         .await?;
 
     let next_cursor = if records.len() as i64 == page_limit {
@@ -1338,25 +1281,19 @@ async fn list_member_restrictions(
 /// Requires nip98 auth.
 async fn unban_member(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
     Query(query): Query<CommunityQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "DELETE",
-        None,
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, None)
+        .await?
+        .act(&slot)?;
 
     let target_bytes = decode_hex_pubkey(&pubkey_hex)?;
-    let community = community_for_host(&state, &query.community_host).await?;
+    let tenant = tenant_for_host(&state, &query.community_host).await?;
 
     let actor_authority = match principal.role {
         AdminRole::Operator => "relay_operator",
@@ -1366,7 +1303,7 @@ async fn unban_member(
     let lifted = state
         .db
         .unban_community_member_with_audit(
-            community,
+            Scope::Home(tenant.community()),
             &target_bytes,
             &principal.pubkey,
             actor_authority,
@@ -1375,6 +1312,7 @@ async fn unban_member(
     if !lifted {
         return Err(ApiError::conflict("no active ban for this member"));
     }
+    state.invalidate_restrictions(&tenant);
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1386,25 +1324,19 @@ async fn unban_member(
 /// Requires nip98 auth.
 async fn untimeout_member(
     State(state): State<Arc<crate::state::AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
     Query(query): Query<CommunityQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let principal_opt = authorize(
-        &state,
-        &headers,
-        uri.path_and_query()
-            .map_or_else(|| uri.path(), |pq| pq.as_str()),
-        "DELETE",
-        None,
-    )
-    .await?;
-
-    let principal = require_mutation_principal(principal_opt)?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, None)
+        .await?
+        .act(&slot)?;
 
     let target_bytes = decode_hex_pubkey(&pubkey_hex)?;
-    let community = community_for_host(&state, &query.community_host).await?;
+    let tenant = tenant_for_host(&state, &query.community_host).await?;
 
     let actor_authority = match principal.role {
         AdminRole::Operator => "relay_operator",
@@ -1414,7 +1346,7 @@ async fn untimeout_member(
     let lifted = state
         .db
         .untimeout_community_member_with_audit(
-            community,
+            Scope::Home(tenant.community()),
             &target_bytes,
             &principal.pubkey,
             actor_authority,
@@ -1423,6 +1355,7 @@ async fn untimeout_member(
     if !lifted {
         return Err(ApiError::conflict("no active timeout for this member"));
     }
+    state.invalidate_restrictions(&tenant);
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1578,6 +1511,7 @@ mod postgres_tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use buzz_db::Scope;
     use sqlx::Row as _;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -1592,7 +1526,7 @@ mod postgres_tests {
     /// Rostered as a config operator in `test_state()` so `authorized()` can
     /// mint NIP-98 credentials that resolve to an Operator principal without a
     /// DB lookup.
-    fn test_operator_keys() -> nostr::Keys {
+    pub(super) fn test_operator_keys() -> nostr::Keys {
         nostr::Keys::parse("0000000000000000000000000000000000000000000000000000000000000001")
             .expect("valid test secret key")
     }
@@ -1606,7 +1540,7 @@ mod postgres_tests {
         nip98_state(vec![test_operator_keys().public_key().to_hex()]).await
     }
 
-    async fn disabled_mode_state() -> Arc<crate::state::AppState> {
+    pub(super) async fn disabled_mode_state() -> Arc<crate::state::AppState> {
         let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
         config.require_relay_membership = false;
         config.redis_url = "redis://127.0.0.1:1".to_string();
@@ -1617,17 +1551,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1662,6 +1594,10 @@ mod postgres_tests {
             "/feedback".to_string(),
             format!("/feedback/{id}"),
             format!("/feedback/{id}/attachments/{HASH}"),
+            "/communities".to_string(),
+            "/members/search?communityHost=a.example&q=a".to_string(),
+            format!("/members/{HASH}?communityHost=a.example"),
+            format!("/events/{HASH}?communityHost=a.example"),
         ]
     }
 
@@ -1690,6 +1626,21 @@ mod postgres_tests {
         request: Request<Body>,
     ) -> axum::response::Response {
         router(state).oneshot(request).await.expect("response")
+    }
+
+    /// Sends an admin-relative request to its mounted path on the production
+    /// router, whose access layer writes the request's line.
+    async fn production_status_for(
+        state: Arc<crate::state::AppState>,
+        mut request: Request<Body>,
+    ) -> axum::response::Response {
+        *request.uri_mut() = format!("{ADMIN_API_PREFIX}{}", request.uri())
+            .parse()
+            .expect("mounted uri");
+        crate::router::build_router(state)
+            .oneshot(request)
+            .await
+            .expect("response")
     }
 
     #[tokio::test]
@@ -1828,8 +1779,10 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres — DB lookup returns 500 without a database"]
     async fn feedback_attachment_rejects_unknown_feedback() {
-        let response = status_for(
-            test_state().await,
+        let state = test_state().await;
+        let (_guard, out) = crate::access::tests::capture_scoped();
+        let response = production_status_for(
+            state,
             status_request(authorized(&format!(
                 "/feedback/{}/attachments/{HASH}",
                 Uuid::nil()
@@ -1837,6 +1790,106 @@ mod postgres_tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // The read's one access line: the login and the read's status.
+        let lines = out.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["outcome"], "success", "{}", lines[0]);
+        assert_eq!(lines[0]["status"], 404, "{}", lines[0]);
+    }
+
+    /// A served attachment writes one access line carrying the feedback id,
+    /// attachment hash, community and final status, in both admin auth
+    /// modes; a network-trusted read carries no key.
+    mod external_infra_minio_tests {
+        use super::*;
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn served_attachment_writes_one_line_in_both_admin_modes() {
+            let signed = nip98_state(vec![test_operator_keys().public_key().to_hex()]).await;
+            let open = disabled_mode_state().await;
+            for (mode, state) in [("nip98", signed), ("network_trusted", open)] {
+                let host = format!("attach-{}.test", Uuid::new_v4().simple());
+                state
+                    .db
+                    .ensure_configured_community(Scope::Fleet, &host)
+                    .await
+                    .expect("ensure community");
+                let tenant = crate::tenant::bind_community(&state.db, &host)
+                    .await
+                    .expect("bind community");
+                let bytes = format!("attachment bytes {}", Uuid::new_v4()).into_bytes();
+                let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+                state
+                    .media_storage
+                    .put(&format!("{sha256}.txt"), &bytes, "text/plain")
+                    .await
+                    .expect("put blob");
+                let meta = buzz_media::BlobMeta {
+                    dim: String::new(),
+                    blurhash: String::new(),
+                    thumb_url: String::new(),
+                    ext: "txt".into(),
+                    mime_type: "text/plain".into(),
+                    size: bytes.len() as u64,
+                    uploaded_at: 0,
+                    duration_secs: None,
+                };
+                state
+                    .media_storage
+                    .put_sidecar(&tenant, &sha256, &meta)
+                    .await
+                    .expect("put sidecar");
+                let feedback_id = Uuid::new_v4();
+                let tags = serde_json::json!([[
+                    "imeta",
+                    format!("url /media/{sha256}.txt"),
+                    format!("x {sha256}")
+                ]]);
+                sqlx::query(
+                    "INSERT INTO product_feedback (id, community_id, event_id, submitter_pubkey, \
+                     category, body, tags, status, event_created_at, received_at) \
+                     VALUES ($1, $2, $3, $4, 'bug', 'see attachment', $5, 'new', now(), now())",
+                )
+                .bind(feedback_id)
+                .bind(tenant.community().as_uuid())
+                .bind([feedback_id.as_bytes().as_slice(), feedback_id.as_bytes()].concat())
+                .bind(vec![9_u8; 32])
+                .bind(&tags)
+                .execute(state.db.pool())
+                .await
+                .expect("insert feedback");
+
+                let uri = format!("/feedback/{feedback_id}/attachments/{sha256}");
+                let request = if mode == "nip98" {
+                    authorized(&uri)
+                } else {
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::HOST, "admin.example")
+                };
+                let (guard, out) = crate::access::tests::capture_scoped();
+                let response = production_status_for(state, status_request(request)).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                drop(guard);
+                assert_eq!(status, StatusCode::OK, "{mode}");
+                assert_eq!(body.as_ref(), bytes.as_slice(), "{mode}");
+                let lines = out.lines();
+                assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
+                let line = &lines[0];
+                assert_eq!(line["method"], mode, "{line}");
+                assert_eq!(line["status"], 200, "{line}");
+                assert_eq!(line["feedback_id"], feedback_id.to_string(), "{line}");
+                assert_eq!(line["attachment_sha256"], sha256.as_str(), "{line}");
+                assert_eq!(line["community"], tenant.community().to_string(), "{line}");
+                if mode == "network_trusted" {
+                    assert!(line.get("pubkey").is_none(), "{line}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -2168,7 +2221,7 @@ mod postgres_tests {
         // Create an isolated community so the test doesn't clash with other rows.
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-test-{}.example", community_uuid.simple());
-        db.ensure_configured_community(&host)
+        db.ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community");
 
@@ -2205,7 +2258,7 @@ mod postgres_tests {
 
         let community_uuid = Uuid::new_v4();
         let host = format!("untimeout-test-{}.example", community_uuid.simple());
-        db.ensure_configured_community(&host)
+        db.ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community");
 
@@ -2236,7 +2289,9 @@ mod postgres_tests {
 
     /// Build an AppState that uses a real Postgres connection pool so HTTP
     /// routes that hit the DB can commit and read back results.
-    async fn nip98_state_with_real_pool(pool: sqlx::PgPool) -> Arc<crate::state::AppState> {
+    pub(super) async fn nip98_state_with_real_pool(
+        pool: sqlx::PgPool,
+    ) -> Arc<crate::state::AppState> {
         let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
         config.require_relay_membership = false;
         config.redis_url = "redis://127.0.0.1:1".to_string();
@@ -2248,17 +2303,15 @@ mod postgres_tests {
             web_dir: None,
         });
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2291,7 +2344,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("list-restrictions-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2301,11 +2354,17 @@ mod postgres_tests {
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
 
         // Insert a permanent ban and a timeout in this community.
-        db.ban_community_member(community, &banned_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture");
+        db.ban_community_member(
+            Scope::Home(community),
+            &banned_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture");
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &timed_out_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2449,7 +2508,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("list-restrict-pg-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2662,7 +2721,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-success-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create other community")
             .id;
@@ -2670,14 +2729,20 @@ mod postgres_tests {
         // Insert a permanent ban as the target member.
         let target_pubkey = vec![0xCCu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
-        db.ban_community_member(community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture");
+        db.ban_community_member(
+            Scope::Home(community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture");
 
         // Also give the same target an active timeout in the same community.
         // Restriction independence: unban must NOT clear the timeout.
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(2),
@@ -2691,20 +2756,34 @@ mod postgres_tests {
         let other_community_uuid = Uuid::new_v4();
         let other_host = format!("unban-other-{}.example", other_community_uuid.simple());
         let other_community = db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .expect("create other community")
             .id;
-        db.ban_community_member(other_community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture for other community");
+        db.ban_community_member(
+            Scope::Home(other_community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture for other community");
 
         let state = nip98_state_with_real_pool(pool.clone()).await;
+        // Restriction rows this pod cached before the lift.
+        let cached_keys = [
+            (community, target_pubkey.clone()),
+            (other_community, target_pubkey.clone()),
+        ];
+        for key in cached_keys.clone() {
+            state.seed_restriction(key, buzz_db::moderation::RestrictionState::default());
+        }
         let target_hex = hex::encode(&target_pubkey);
         let path = format!("/members/{target_hex}/ban?communityHost={host}");
         let auth = make_nostr_auth_delete(&test_operator_keys(), &path);
         let response = status_for(
-            state,
+            Arc::clone(&state),
             Request::builder()
                 .method("DELETE")
                 .uri(&path)
@@ -2720,10 +2799,16 @@ mod postgres_tests {
             StatusCode::NO_CONTENT,
             "unban of an active ban must return 204"
         );
+        // The lift drops the community's cached rows (and, over Redis, every
+        // other pod's); another community's stay.
+        // Mutation: drop `invalidate_restrictions` from the handler → RED.
+        let [lifted, elsewhere] = cached_keys;
+        assert!(state.restriction_cache.entry(&lifted).is_none());
+        assert!(state.restriction_cache.entry(&elsewhere).is_some());
 
         // Ban must be cleared in the target community.
         let ban = db
-            .get_community_ban(community, &target_pubkey)
+            .get_community_ban(Scope::Home(community), &target_pubkey)
             .await
             .expect("read ban after unban");
         assert!(
@@ -2743,7 +2828,7 @@ mod postgres_tests {
 
         // Audit row must exist in the target community.
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         let unban_action = actions.iter().find(|a| a.action == "unban");
@@ -2766,7 +2851,7 @@ mod postgres_tests {
 
         // Other community's ban must be untouched (tenant isolation).
         let other_ban = db
-            .get_community_ban(other_community, &target_pubkey)
+            .get_community_ban(Scope::Home(other_community), &target_pubkey)
             .await
             .expect("read other community ban");
         assert!(
@@ -2786,7 +2871,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("untimeout-success-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2794,7 +2879,7 @@ mod postgres_tests {
         let target_pubkey = vec![0xDDu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2805,21 +2890,27 @@ mod postgres_tests {
 
         // Also give the same target an active ban in the same community.
         // Restriction independence: untimeout must NOT clear the ban.
-        db.ban_community_member(community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture alongside timeout");
+        db.ban_community_member(
+            Scope::Home(community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture alongside timeout");
 
         // Cross-community isolation: give the same target a timeout in a second
         // community. The untimeout must NOT clear it (binds community_id = $1).
         let other_community_uuid = Uuid::new_v4();
         let other_host = format!("untimeout-other-{}.example", other_community_uuid.simple());
         let other_community = db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .expect("create other community")
             .id;
         db.timeout_community_member(
-            other_community,
+            Scope::Home(other_community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2829,11 +2920,19 @@ mod postgres_tests {
         .expect("insert timeout fixture for other community");
 
         let state = nip98_state_with_real_pool(pool.clone()).await;
+        // Restriction rows this pod cached before the lift.
+        let cached_keys = [
+            (community, target_pubkey.clone()),
+            (other_community, target_pubkey.clone()),
+        ];
+        for key in cached_keys.clone() {
+            state.seed_restriction(key, buzz_db::moderation::RestrictionState::default());
+        }
         let target_hex = hex::encode(&target_pubkey);
         let path = format!("/members/{target_hex}/timeout?communityHost={host}");
         let auth = make_nostr_auth_delete(&test_operator_keys(), &path);
         let response = status_for(
-            state,
+            Arc::clone(&state),
             Request::builder()
                 .method("DELETE")
                 .uri(&path)
@@ -2849,10 +2948,16 @@ mod postgres_tests {
             StatusCode::NO_CONTENT,
             "untimeout of an active timeout must return 204"
         );
+        // The lift drops the community's cached rows (and, over Redis, every
+        // other pod's); another community's stay.
+        // Mutation: drop `invalidate_restrictions` from the handler → RED.
+        let [lifted, elsewhere] = cached_keys;
+        assert!(state.restriction_cache.entry(&lifted).is_none());
+        assert!(state.restriction_cache.entry(&elsewhere).is_some());
 
         // Timeout must be cleared in the target community.
         let restriction = db
-            .get_community_ban(community, &target_pubkey)
+            .get_community_ban(Scope::Home(community), &target_pubkey)
             .await
             .expect("read ban after untimeout");
         assert!(
@@ -2874,7 +2979,7 @@ mod postgres_tests {
         // A regression that dropped the community_id = $1 WHERE clause would
         // clear this timeout and fail this assertion.
         let other_restriction = db
-            .get_community_ban(other_community, &target_pubkey)
+            .get_community_ban(Scope::Home(other_community), &target_pubkey)
             .await
             .expect("read other community restriction");
         assert!(
@@ -2887,7 +2992,7 @@ mod postgres_tests {
 
         // Audit row must exist.
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         let untimeout_action = actions.iter().find(|a| a.action == "untimeout");
@@ -2923,7 +3028,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-expired-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2932,7 +3037,7 @@ mod postgres_tests {
         let target_pubkey = vec![0xEEu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
         db.ban_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             None,
@@ -2966,7 +3071,7 @@ mod postgres_tests {
 
         // No audit row should have been inserted (transaction rolled back).
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         assert!(
@@ -3031,7 +3136,7 @@ mod postgres_tests {
 
     /// Build a test AppState in nip98 mode with the given operator pubkeys
     /// (populated in relay_operator_pubkeys config) and an AlwaysFreshReplayGuard.
-    async fn nip98_state(pubkeys: Vec<String>) -> Arc<crate::state::AppState> {
+    pub(super) async fn nip98_state(pubkeys: Vec<String>) -> Arc<crate::state::AppState> {
         nip98_state_with_replay(pubkeys, Arc::new(AlwaysFreshReplayGuard)).await
     }
 
@@ -3042,7 +3147,7 @@ mod postgres_tests {
         let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
         config.require_relay_membership = false;
         config.redis_url = "redis://127.0.0.1:1".to_string();
-        // Populate relay_operator_pubkeys so resolve_admin_principal can grant
+        // Populate relay_operator_pubkeys so lookup_admin_principal can grant
         // Operator/Config to the test pubkeys without a DB lookup.
         config.relay_operator_pubkeys = pubkeys;
         // Ensure relay_operator_api_origin is set (required when pubkeys is non-empty).
@@ -3056,17 +3161,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3092,7 +3195,7 @@ mod postgres_tests {
     /// on `admin.example` (the test host). The path should be the handler-level
     /// path (e.g. `/reports`); this helper prefixes it with `ADMIN_API_PREFIX`
     /// to match the canonical URL the auth layer constructs in production.
-    fn make_nostr_auth(keys: &nostr::Keys, path: &str) -> String {
+    pub(super) fn make_nostr_auth(keys: &nostr::Keys, path: &str) -> String {
         use nostr::{EventBuilder, Kind, Tag};
         let url = format!("https://admin.example{ADMIN_API_PREFIX}{path}");
         let tags = vec![
@@ -3550,17 +3653,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3628,17 +3729,15 @@ mod postgres_tests {
             .await
             .expect("connect to test DB");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3668,7 +3767,7 @@ mod postgres_tests {
             .expect("clear prior operator row");
         state
             .db
-            .upsert_relay_operator(&owner_bytes, "moderator", &owner_bytes, true)
+            .upsert_relay_operator(Scope::Fleet, &owner_bytes, "moderator", &owner_bytes, true)
             .await
             .expect("insert DB operator row for owner");
 
@@ -3755,17 +3854,15 @@ mod postgres_tests {
         drop(state); // not used
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3889,7 +3986,7 @@ mod postgres_tests {
     /// Build a NIP-98 `Authorization: Nostr` header from an explicit raw tag
     /// list, so a test can inject duplicate `u`/`method`/`payload` tags that the
     /// typed helpers can't express. Signs a real kind-27235 event.
-    fn make_nostr_auth_raw_tags(keys: &nostr::Keys, tags: Vec<nostr::Tag>) -> String {
+    pub(super) fn make_nostr_auth_raw_tags(keys: &nostr::Keys, tags: Vec<nostr::Tag>) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
         use nostr::{EventBuilder, Kind};
@@ -4024,8 +4121,8 @@ mod postgres_tests {
     }
 
     /// POST /reports/{id}/resolve in disabled mode → 403. Disabled mode is
-    /// always read-only: `authorize()` resolves no principal, so
-    /// `require_mutation_principal` rejects every mutation with 403.
+    /// read-only: `authorize()` returns `NetworkTrusted`, so the act check
+    /// rejects every mutation with 403.
     #[tokio::test]
     async fn mutation_routes_in_disabled_mode_return_403() {
         let state = disabled_mode_state().await;
@@ -4096,12 +4193,112 @@ mod postgres_tests {
         );
     }
 
-    /// Moderator cannot access staffing endpoints.
+    /// Staffing is Operator-only for signed callers: a DB-rostered Moderator
+    /// gets 403 on every `/operators` route and writes neither the target's
+    /// roster row nor its audit log, while a config Operator succeeds on the
+    /// same requests. This is the only
+    /// test that tells `.operator()` apart from `.act()`; unsigned and
+    /// disabled-mode requests are refused by both.
     #[tokio::test]
     #[ignore = "requires Postgres — moderator DB lookup"]
     async fn moderator_cannot_access_staffing_endpoints() {
-        // This test needs DB to resolve moderator role.
-        // Covered by negative-matrix integration test suite.
+        let operator_keys = nostr::Keys::generate();
+        let state = nip98_state(vec![operator_keys.public_key().to_hex()]).await;
+        let pool = sqlx::PgPool::connect(&database_url())
+            .await
+            .expect("connect to test DB");
+        let moderator_keys = nostr::Keys::generate();
+        let target_keys = nostr::Keys::generate();
+        let target_hex = target_keys.public_key().to_hex();
+        let target_bytes = target_keys.public_key().to_bytes().to_vec();
+        let grant_body = r#"{"role":"moderator"}"#.as_bytes();
+
+        let send = |keys: &nostr::Keys, method: &str, path: &str| {
+            let auth = match method {
+                "GET" => make_nostr_auth(keys, path),
+                "PUT" => make_nostr_auth_put(keys, path, grant_body),
+                "DELETE" => make_nostr_auth_delete(keys, path),
+                other => unreachable!("unexpected method {other}"),
+            };
+            let body = if method == "PUT" {
+                Body::from(grant_body.to_vec())
+            } else {
+                Body::empty()
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "admin.example")
+                .header(header::AUTHORIZATION, auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .expect("request");
+            status_for(state.clone(), request)
+        };
+        let target_rows = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM relay_operators WHERE pubkey = $1")
+                .bind(&target_bytes)
+                .fetch_one(&pool)
+                .await
+                .expect("count roster rows")
+        };
+        // The target's full roster row plus its audit-row count. The target is
+        // a fresh key, so scoping the audit count to it ignores concurrent tests.
+        let target_snapshot = || async {
+            sqlx::query_as::<_, (Option<String>, i64)>(
+                "SELECT (SELECT r::text FROM relay_operators r WHERE r.pubkey = $1), \
+                        (SELECT COUNT(*) FROM relay_operator_audit WHERE target_pubkey = $1)",
+            )
+            .bind(&target_bytes)
+            .fetch_one(&pool)
+            .await
+            .expect("snapshot target roster and audit")
+        };
+
+        // Roster the Moderator in the DB, and the target too so DELETE has a row.
+        for keys in [&moderator_keys, &target_keys] {
+            let path = format!("/operators/{}", keys.public_key().to_hex());
+            let granted = send(&operator_keys, "PUT", &path).await;
+            assert_eq!(granted.status(), StatusCode::OK, "seed grant {path}");
+        }
+
+        let target_path = format!("/operators/{target_hex}");
+        for (method, path) in [
+            ("GET", "/operators"),
+            ("PUT", target_path.as_str()),
+            ("DELETE", target_path.as_str()),
+        ] {
+            let before = target_snapshot().await;
+            let denied = send(&moderator_keys, method, path).await;
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "Moderator {method} {path} must be refused"
+            );
+            assert_eq!(
+                target_snapshot().await,
+                before,
+                "refused Moderator {method} {path} must not write the roster or audit log"
+            );
+        }
+
+        for (method, path) in [
+            ("GET", "/operators"),
+            ("PUT", target_path.as_str()),
+            ("DELETE", target_path.as_str()),
+        ] {
+            let allowed = send(&operator_keys, method, path).await;
+            assert_eq!(allowed.status(), StatusCode::OK, "Operator {method} {path}");
+        }
+        assert_eq!(
+            target_rows().await,
+            0,
+            "Operator DELETE must remove the row"
+        );
+
+        let moderator_path = format!("/operators/{}", moderator_keys.public_key().to_hex());
+        let cleanup = send(&operator_keys, "DELETE", &moderator_path).await;
+        assert_eq!(cleanup.status(), StatusCode::OK, "cleanup revoke");
     }
 
     /// Config-backed pubkey upsert → 409 Conflict.
@@ -4124,17 +4321,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4197,17 +4392,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4267,17 +4460,15 @@ mod postgres_tests {
         });
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -5360,7 +5551,7 @@ mod postgres_tests {
             // Kick needs a channel-scoped report.
             sqlx::query(
                 "WITH ch AS (INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-                 SELECT gen_random_uuid(), community_id, 'staff-guard', 'stream', 'open', $2 \
+                 SELECT gen_random_uuid(), community_id, 'staff-guard-' || $1::uuid::text, 'stream', 'open', $2 \
                  FROM moderation_reports WHERE id = $1 RETURNING id) \
                  UPDATE moderation_reports SET channel_id = (SELECT id FROM ch) WHERE id = $1",
             )
@@ -6069,17 +6260,15 @@ mod postgres_tests {
             web_dir: None,
         });
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -6311,9 +6500,11 @@ mod postgres_tests {
             target_event_id.as_slice(),
             None, // no parent
             None,
+            &nostr::Keys::generate(),
         )
         .await
-        .expect("execute_delete_with_marker");
+        .expect("execute_delete_with_marker")
+        .0;
         assert!(committed, "delete mutation+marker must commit");
 
         // Crash point: step_marker is set but action not yet finalized.
@@ -6447,7 +6638,12 @@ mod postgres_tests {
         let outbox_lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut outbox_batch = state
             .db
-            .claim_pending_admin_outbox_batch("tombstone-delivery-worker", outbox_lease_until, 100)
+            .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
+                "tombstone-delivery-worker",
+                outbox_lease_until,
+                100,
+            )
             .await
             .expect("claim tombstone outbox batch");
         let outbox_row_idx = outbox_batch
@@ -6752,7 +6948,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -6791,7 +6987,12 @@ mod postgres_tests {
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut batch = state
             .db
-            .claim_pending_admin_outbox_batch("timeout-notice-worker", lease_until, 100)
+            .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
+                "timeout-notice-worker",
+                lease_until,
+                100,
+            )
             .await
             .expect("claim outbox batch");
         let idx = batch
@@ -7132,7 +7333,7 @@ mod postgres_tests {
         let channel_id = uuid::Uuid::new_v4();
         sqlx::query(
             r#"INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by)
-               VALUES ($1, $2, 'event-report-ch', 'stream', 'open', $3)"#,
+               VALUES ($1, $2, 'event-report-ch-' || $1::uuid::text, 'stream', 'open', $3)"#,
         )
         .bind(channel_id)
         .bind(community_id)
@@ -7207,7 +7408,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7245,7 +7446,7 @@ mod postgres_tests {
         // Report resolved, action succeeded.
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7282,7 +7483,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7314,6 +7515,228 @@ mod postgres_tests {
         .await
         .expect("ban existence");
         assert!(banned, "the stored author must be banned");
+    }
+
+    /// Targets admin reads must hide but enforcement must still reach: a
+    /// hidden (shared-gated) kind, and a deletion of an author-only event,
+    /// which is private by its `k` tag alone.
+    fn hidden_targets() -> [(i32, serde_json::Value); 2] {
+        [
+            (
+                buzz_core::kind::SHARED_GATED_KINDS[0] as i32,
+                serde_json::json!([["shared", "true"]]),
+            ),
+            (
+                buzz_core::kind::KIND_DELETION as i32,
+                serde_json::json!([["k", buzz_core::kind::KIND_EVENT_REMINDER.to_string()]]),
+            ),
+        ]
+    }
+
+    /// Seed an event report in the `admin.example` community whose target is
+    /// authored by `author` and stored with `kind` and `tags`. Returns the
+    /// report id.
+    async fn seed_hidden_kind_event_report(
+        pool: &sqlx::PgPool,
+        author: &[u8],
+        (kind, tags): &(i32, serde_json::Value),
+    ) -> Uuid {
+        let host_report = seed_admin_host_report(pool, "open").await;
+        let community_id: Uuid =
+            sqlx::query_scalar("SELECT community_id FROM moderation_reports WHERE id = $1")
+                .bind(host_report)
+                .fetch_one(pool)
+                .await
+                .expect("admin.example community");
+        cleanup_admin_host_report(pool, host_report).await;
+        let (report_id, _channel_id, target_event_id) =
+            e2e_event_report_with_author(pool, community_id, author).await;
+        sqlx::query("UPDATE events SET kind = $3, tags = $4 WHERE community_id = $1 AND id = $2")
+            .bind(community_id)
+            .bind(target_event_id.as_slice())
+            .bind(kind)
+            .bind(tags)
+            .execute(pool)
+            .await
+            .expect("make target a hidden kind");
+        report_id
+    }
+
+    /// Ban through the real resolve route on a report whose target is a hidden
+    /// kind: the real author is banned, and report detail still hides it.
+    #[tokio::test]
+    #[ignore = "requires Postgres — resolve ban on a hidden-kind target bans the author, detail stays hidden"]
+    async fn resolve_ban_on_hidden_kind_target_bans_author_without_revealing_it() {
+        for target in hidden_targets() {
+            resolve_ban_on_hidden_target(&target).await;
+        }
+    }
+
+    async fn resolve_ban_on_hidden_target(target: &(i32, serde_json::Value)) {
+        let keys = nostr::Keys::generate();
+        let state = nip98_state(vec![keys.public_key().to_hex()]).await;
+        let pool = e2e_pool().await;
+        let author = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let report_id = seed_hidden_kind_event_report(&pool, &author, target).await;
+
+        let path = format!("/reports/{report_id}/resolve");
+        let body = serde_json::json!({ "action": "ban", "requestId": Uuid::new_v4() }).to_string();
+        let response = status_for(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header(header::HOST, "admin.example")
+                .header(
+                    header::AUTHORIZATION,
+                    make_nostr_auth_post(&keys, &path, body.as_bytes()),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "ban must be accepted");
+        let resolved: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        let mut keys_seen: Vec<&str> = resolved
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys_seen.sort_unstable();
+        assert_eq!(
+            keys_seen,
+            ["activeAction", "status"],
+            "resolve returns only status/action"
+        );
+        assert!(
+            !resolved.to_string().contains(&hex::encode(&author)),
+            "resolve response must not reveal the hidden target's author"
+        );
+
+        let banned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM community_bans b JOIN moderation_reports r \
+             ON r.community_id = b.community_id WHERE r.id = $1 AND b.pubkey = $2)",
+        )
+        .bind(report_id)
+        .bind(&author)
+        .fetch_one(&pool)
+        .await
+        .expect("ban existence");
+        assert!(banned, "the hidden target's author must be banned");
+
+        let detail_path = format!("/reports/{report_id}");
+        let response = status_for(
+            state,
+            Request::builder()
+                .uri(&detail_path)
+                .header(header::HOST, "admin.example")
+                .header(header::AUTHORIZATION, make_nostr_auth(&keys, &detail_path))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert!(detail["message"].is_null(), "detail must hide the target");
+        assert!(detail["targetAuthorPubkey"].is_null());
+    }
+
+    /// An accepted-but-unfinished ban on a hidden-kind target converges in the
+    /// recovery worker, which re-derives the author from the report.
+    #[tokio::test]
+    #[ignore = "requires Postgres — stranded ban on a hidden-kind target recovers"]
+    async fn stranded_ban_on_hidden_kind_target_recovers_via_worker() {
+        for target in hidden_targets() {
+            stranded_ban_on_hidden_target_recovers(&target).await;
+        }
+    }
+
+    async fn stranded_ban_on_hidden_target_recovers(target: &(i32, serde_json::Value)) {
+        let pool = e2e_pool().await;
+        let author = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let report_id = seed_hidden_kind_event_report(&pool, &author, target).await;
+        let (community_id, channel_id): (Uuid, Option<Uuid>) =
+            sqlx::query_as("SELECT community_id, channel_id FROM moderation_reports WHERE id = $1")
+                .bind(report_id)
+                .fetch_one(&pool)
+                .await
+                .expect("report row");
+        let actor = vec![0x61u8; 32];
+
+        let action_id = match buzz_db::relay_admin_actions::claim_report(
+            &pool,
+            buzz_core::CommunityId::from_uuid(community_id),
+            report_id,
+            Uuid::new_v4(),
+            &actor,
+            "operator",
+            "ban",
+            None,
+            None,
+            "resolve:ban",
+            "relay_operator",
+            Some(author.as_slice()),
+            None,
+            channel_id,
+        )
+        .await
+        .expect("claim")
+        {
+            buzz_db::relay_admin_actions::ClaimResult::Claimed(a) => a.id,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        let _ = buzz_db::relay_admin_actions::begin_enforcing(&pool, action_id)
+            .await
+            .expect("begin_enforcing");
+        sqlx::query(
+            "UPDATE relay_admin_actions SET action_lease_expires_at = $2, action_lease_token = NULL WHERE id = $1",
+        )
+        .bind(action_id)
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(300))
+        .execute(&pool)
+        .await
+        .expect("expire lease");
+
+        let claim = buzz_db::relay_admin_actions::claim_stranded_action_batch(
+            &pool,
+            "e2e-stranded-ban-hidden",
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+            1000,
+        )
+        .await
+        .expect("claim_stranded_action_batch")
+        .into_iter()
+        .find(|c| c.record.id == action_id)
+        .expect("stranded action must appear in batch");
+        let state = state_from_pool(pool.clone()).await;
+        crate::handlers::admin_action_worker::recover_one(&state, claim).await;
+
+        let final_rec = buzz_db::relay_admin_actions::get_action(&pool, action_id)
+            .await
+            .expect("get_action")
+            .expect("exists");
+        assert_eq!(final_rec.state, "succeeded", "stranded ban must converge");
+        let banned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM community_bans WHERE community_id = $1 AND pubkey = $2)",
+        )
+        .bind(community_id)
+        .bind(&author)
+        .fetch_one(&pool)
+        .await
+        .expect("ban existence");
+        assert!(banned, "the hidden target's author must be banned");
     }
 
     #[tokio::test]
@@ -7373,7 +7796,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7402,7 +7825,7 @@ mod postgres_tests {
         // The report must be untouched: still open, no action row claimed.
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7473,7 +7896,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7601,7 +8024,7 @@ mod postgres_tests {
         let state = state_from_pool(pool.clone()).await;
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("exists");
@@ -7673,7 +8096,7 @@ mod postgres_tests {
         let _tenant = e2e_tenant(community_id, "worker-midflight-purge.example");
         state
             .membership_cache
-            .insert((cid, channel_id, author.clone()), true);
+            .seed_member((cid, channel_id, author.clone()), true);
         let conn_id = uuid::Uuid::new_v4();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(1);
@@ -7717,8 +8140,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &author,
                 "purge-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -7749,7 +8171,7 @@ mod postgres_tests {
         // the persisted enforcement_target_pubkey / enforcement_channel_id columns.
         let report_after = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7785,7 +8207,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, author.clone()))
+                .cached_member(&(cid, channel_id, author.clone()))
                 .is_none(),
             "crash-recovery must clear membership cache after purged-event kick re-drive"
         );
@@ -7802,7 +8224,7 @@ mod postgres_tests {
         // 3. Workflow disabled.
         let wf = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get_workflow");
         assert!(
@@ -7821,7 +8243,7 @@ mod postgres_tests {
         );
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7962,7 +8384,12 @@ mod postgres_tests {
             let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
             let mut batch = state
                 .db
-                .claim_pending_admin_outbox_batch("e2e-delivery-fail-worker", lease_until, 100)
+                .claim_pending_admin_outbox_batch(
+                    Scope::Fleet,
+                    "e2e-delivery-fail-worker",
+                    lease_until,
+                    100,
+                )
                 .await
                 .expect("claim_pending_admin_outbox_batch");
 
@@ -8090,7 +8517,7 @@ mod postgres_tests {
             .expect("exists");
         let host = state
             .db
-            .lookup_community_host(cid)
+            .lookup_community_host(Scope::Fleet, cid)
             .await
             .expect("lookup")
             .expect("host");
@@ -8707,7 +9134,7 @@ mod postgres_tests {
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let batch_a = state
             .db
-            .claim_pending_admin_outbox_batch("race-c2-worker-a", lease_until, 100)
+            .claim_pending_admin_outbox_batch(Scope::Fleet, "race-c2-worker-a", lease_until, 100)
             .await
             .expect("claim batch A");
         let row_a = batch_a
@@ -8728,6 +9155,7 @@ mod postgres_tests {
         let batch_b = state
             .db
             .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
                 "race-c2-worker-b",
                 chrono::Utc::now() + chrono::Duration::seconds(30),
                 100,
@@ -8815,18 +9243,6 @@ mod postgres_tests {
         // `fail_outbox_row` (not `mark_outbox_delivered`) when the insert itself
         // fails — so nothing is durably persisted, and the row is NOT marked delivered.
         //
-        // The failure is induced AFTER tenant resolution, inside `emit_system_message`'s
-        // `insert_event` call, by:
-        //  1. Building a dedicated test pool whose `after_connect` sets the
-        //     `buzz.created_at_floor` GUC session-locally (not database-globally).
-        //     Every connection from that pool inherits the floor; no other pool or
-        //     test is affected, and there is no cleanup race on panic.
-        //  2. Backdating the outbox row's `created_at` beyond that floor.
-        //  `emit_system_message` derives the Nostr event's `created_at` from
-        //  `row.created_at` (the idempotency timestamp). With the floor active, the
-        //  deferrable trigger fires on INSERT and raises a check_violation, which
-        //  `insert_event` propagates as `Err`. The `?` in `emit_system_message` then
-        //  propagates it up through `deliver_tombstone → deliver_one → fail_outbox_row`.
         let pool = e2e_pool().await;
         let (community_id, _host) = e2e_community(&pool, "race-c3").await;
         let target = vec![24u8; 32];
@@ -8930,47 +9346,26 @@ mod postgres_tests {
         .await
         .expect("insert fail-outbox row");
 
-        // Backdate the outbox row's created_at so emit_system_message uses an old
-        // idempotency_ts. The events_created_at_floor trigger will reject the INSERT
-        // once we arm the GUC below.
-        sqlx::query(
-            "UPDATE relay_admin_outbox SET created_at = now() - interval '10 seconds' WHERE id = $1",
+        // Inject a durable insert failure only in this per-test database. This
+        // exercises error propagation and retry state independently of the floor.
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_c3_system_message() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.kind = 40099 THEN \
+             RAISE EXCEPTION 'injected system-message insert failure' USING ERRCODE = '23514'; \
+             END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER reject_c3_system_message BEFORE INSERT ON events \
+             FOR EACH ROW EXECUTE FUNCTION reject_c3_system_message();",
         )
-        .bind(fail_outbox_id)
         .execute(&pool)
         .await
-        .expect("backdate outbox created_at");
+        .expect("install isolated insert failure");
+        let fresh_state = state_from_pool(pool.clone()).await;
 
-        // Build a dedicated pool whose after_connect sets buzz.created_at_floor = 5
-        // session-locally on each connection (set_config 3rd arg false = session scope).
-        // A floor of 5 s means any event with created_at > 5 s ago is rejected.
-        // Our outbox row's created_at is ~10 s ago → trigger fires on insert_event.
-        // This pool is fully isolated: no other pool or test is affected, and there
-        // is no cleanup dependence (dropping the pool closes all its connections).
-        let db_url = database_url();
-        let floor_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .after_connect(|conn, _meta| {
-                Box::pin(async move {
-                    sqlx::query("SELECT set_config('buzz.created_at_floor', '5', false)")
-                        .execute(conn)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&db_url)
-            .await
-            .expect("connect floor pool");
-
-        // Build an AppState around the floor pool so deliver_one's insert_event call
-        // runs on a connection where the deferrable trigger is active.
-        let fresh_state = state_from_pool(floor_pool.clone()).await;
-
-        // Claim the row via the floor pool so deliver_one has a real claim token.
+        // Claim the row so deliver_one has a real claim token.
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut batch = fresh_state
             .db
-            .claim_pending_admin_outbox_batch("race-c3-worker", lease_until, 100)
+            .claim_pending_admin_outbox_batch(Scope::Fleet, "race-c3-worker", lease_until, 100)
             .await
             .expect("claim outbox batch");
         let row_idx = batch
@@ -8979,14 +9374,18 @@ mod postgres_tests {
             .expect("fail_outbox_id must be in batch");
         let row = batch.remove(row_idx);
 
-        // deliver_one fails inside emit_system_message at insert_event (deferrable
-        // floor-guard trigger → check_violation) and must call fail_outbox_row —
+        // deliver_one fails inside emit_system_message at insert_event and
+        // must call fail_outbox_row —
         // NOT mark_outbox_delivered.
         crate::handlers::admin_outbox_worker::deliver_one(&fresh_state, &row).await;
 
-        // Drop the floor pool — all its connections close, GUC vanishes with them.
-        // No ALTER DATABASE, no global state, no reset required.
-        drop(floor_pool);
+        sqlx::raw_sql(
+            "DROP TRIGGER reject_c3_system_message ON events; \
+             DROP FUNCTION reject_c3_system_message();",
+        )
+        .execute(&pool)
+        .await
+        .expect("remove isolated insert failure");
 
         // No tombstone event was persisted — the failure was inside insert_event.
         let post_event_count: i64 = sqlx::query_scalar(
@@ -9122,7 +9521,7 @@ mod postgres_tests {
             let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
             let warm_batch = state
                 .db
-                .claim_pending_admin_outbox_batch("notice-warmup", lease_until, 100)
+                .claim_pending_admin_outbox_batch(Scope::Fleet, "notice-warmup", lease_until, 100)
                 .await
                 .expect("warmup claim batch");
             let warm_row = warm_batch
@@ -9155,7 +9554,12 @@ mod postgres_tests {
             let state_a = state_from_pool(pool.clone()).await;
             let batch = state_a
                 .db
-                .claim_pending_admin_outbox_batch("notice-worker-a", lease_until_a, 100)
+                .claim_pending_admin_outbox_batch(
+                    Scope::Fleet,
+                    "notice-worker-a",
+                    lease_until_a,
+                    100,
+                )
                 .await
                 .expect("claim batch a");
             batch
@@ -9251,6 +9655,190 @@ mod postgres_tests {
     }
 
     // ── Kick live side effects: crash-recovery and re-add race ────────────────
+
+    /// A channel deleted between a committed kick and its recovery leaves no
+    /// roster to refresh. Recovery must treat that as convergence and finalize,
+    /// without running the removal again.
+    #[tokio::test]
+    #[ignore = "requires Postgres — a deleted channel does not strand a committed kick"]
+    async fn crash_recovery_finalizes_kick_after_channel_deleted() {
+        let pool = e2e_pool().await;
+        let (community_id, host) = e2e_community(&pool, "kick-recovery-deleted").await;
+        let cid = buzz_core::CommunityId::from_uuid(community_id);
+        let target = vec![0xAAu8; 32];
+        let actor = vec![0xBBu8; 32];
+
+        // Seed channel + member.
+        let channel_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by)
+               VALUES ($1, $2, 'recovery-deleted-ch', 'stream', 'open', $3)"#,
+        )
+        .bind(channel_id)
+        .bind(community_id)
+        .bind(&actor)
+        .execute(&pool)
+        .await
+        .expect("create channel");
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) VALUES ($1, $2, $3, 'member')",
+        )
+        .bind(community_id)
+        .bind(channel_id)
+        .bind(&target)
+        .execute(&pool)
+        .await
+        .expect("add member");
+
+        let report_id = e2e_report_pubkey(&pool, community_id, &target).await;
+
+        // Claim → enforcing → lease → kick + commit marker (simulates process
+        // that committed the kick but crashed before live side effects ran).
+        let action_id = match buzz_db::relay_admin_actions::claim_report(
+            &pool,
+            cid,
+            report_id,
+            uuid::Uuid::new_v4(),
+            &actor,
+            "operator",
+            "kick",
+            None,
+            None,
+            "resolve:kick",
+            "relay_operator",
+            Some(&target),
+            None,
+            Some(channel_id),
+        )
+        .await
+        .expect("claim")
+        {
+            buzz_db::relay_admin_actions::ClaimResult::Claimed(a) => a.id,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        let _ = buzz_db::relay_admin_actions::begin_enforcing(&pool, action_id)
+            .await
+            .expect("begin_enforcing");
+        let lease_until = chrono::Utc::now() + chrono::Duration::seconds(60);
+        let lease_token =
+            match buzz_db::relay_admin_actions::acquire_action_lease(&pool, action_id, lease_until)
+                .await
+                .expect("acquire lease")
+            {
+                buzz_db::relay_admin_actions::LeaseResult::Acquired(t) => t,
+                other => panic!("expected Acquired, got {other:?}"),
+            };
+        let kick_result = buzz_db::relay_admin_actions::execute_kick_with_marker(
+            &pool,
+            action_id,
+            lease_token,
+            cid,
+            channel_id,
+            &target,
+            &actor,
+        )
+        .await
+        .expect("execute_kick_with_marker");
+        assert!(
+            matches!(
+                kick_result,
+                buzz_db::relay_admin_actions::KickWithMarkerResult::Removed
+            ),
+            "kick must commit before the simulated crash"
+        );
+
+        // Expire the lease so the recovery worker can re-claim.
+        sqlx::query(
+            "UPDATE relay_admin_actions SET action_lease_expires_at = $2, action_lease_token = NULL WHERE id = $1",
+        )
+        .bind(action_id)
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(300))
+        .execute(&pool)
+        .await
+        .expect("expire lease");
+
+        let removed_at = || async {
+            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                "SELECT removed_at FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+            )
+            .bind(community_id)
+            .bind(channel_id)
+            .bind(&target)
+            .fetch_one(&pool)
+            .await
+            .expect("member row")
+        };
+        let removed_before = removed_at().await.expect("kick removed the member");
+
+        // Discovery published before the delete, which is stale once the
+        // channel is gone; recovery must clean it up before the notice.
+        let state = state_from_pool(pool.clone()).await;
+        let tenant = e2e_tenant(community_id, &host);
+        crate::handlers::side_effects::emit_group_discovery_events(&tenant, &state, channel_id)
+            .await
+            .expect("seed discovery");
+        let live_discovery = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2 \
+                 AND kind IN (39000, 39001, 39002) AND deleted_at IS NULL",
+            )
+            .bind(community_id)
+            .bind(channel_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count discovery")
+        };
+        assert!(live_discovery().await > 0, "stale discovery seeded");
+        assert!(
+            buzz_db::channel::soft_delete_channel(&pool, cid, channel_id)
+                .await
+                .expect("delete channel")
+        );
+        let mut barrier = crate::handlers::side_effects::notice_barrier::install(&target);
+        let batch = buzz_db::relay_admin_actions::claim_stranded_action_batch(
+            &pool,
+            "e2e-kick-recovery-deleted",
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+            1000,
+        )
+        .await
+        .expect("claim_stranded_action_batch");
+        let claim = batch
+            .into_iter()
+            .find(|c| c.record.id == action_id)
+            .expect("stranded action must appear in batch");
+        let recovery = tokio::spawn({
+            let state = state.clone();
+            async move { crate::handlers::admin_action_worker::recover_one(&state, claim).await }
+        });
+        let (noticed, release) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), barrier.next())
+                .await
+                .expect("recovery sent no removal notice")
+                .expect("barrier open");
+        assert_eq!(noticed, channel_id);
+        assert_eq!(
+            live_discovery().await,
+            0,
+            "removal notice sent before discovery cleanup"
+        );
+        release.send(()).expect("recovery waiting");
+        recovery.await.expect("recovery task");
+
+        let final_rec = buzz_db::relay_admin_actions::get_action(&pool, action_id)
+            .await
+            .expect("get_action")
+            .expect("record must still exist");
+        assert_eq!(
+            final_rec.state, "succeeded",
+            "recovery must finalize the kick"
+        );
+        assert_eq!(
+            removed_at().await,
+            Some(removed_before),
+            "recovery must not run the removal again"
+        );
+    }
 
     /// Recovery seam: commit kick marker, simulate crash, re-drive via the real
     /// recovery worker entry point and assert all three live side effects fire:
@@ -9364,7 +9952,7 @@ mod postgres_tests {
 
         state
             .membership_cache
-            .insert((cid, channel_id, target.clone()), true);
+            .seed_member((cid, channel_id, target.clone()), true);
 
         let conn_id = uuid::Uuid::new_v4();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -9410,8 +9998,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "recovery-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -9424,7 +10011,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target.clone()))
+                .cached_member(&(cid, channel_id, target.clone()))
                 .is_some(),
             "pre-condition: membership cache entry must exist before recovery"
         );
@@ -9438,7 +10025,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -9466,7 +10053,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target.clone()))
+                .cached_member(&(cid, channel_id, target.clone()))
                 .is_none(),
             "crash-recovery re-drive must clear the membership cache"
         );
@@ -9484,7 +10071,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -9678,8 +10265,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "readd-race-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -9718,7 +10304,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -9729,7 +10315,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .is_member(cid, channel_id, &target)
+                .is_member(Scope::Channel(cid, channel_id), &target)
                 .await
                 .expect("is_member"),
             "recovery must NOT remove the re-added membership row"
@@ -9926,8 +10512,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "pool1-fence-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -9940,7 +10525,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -9966,7 +10551,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after effects")
                 .enabled,
@@ -10039,8 +10624,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "wf-tx-fail-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10053,7 +10637,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10199,7 +10783,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after fault")
                 .enabled,
@@ -10258,7 +10842,7 @@ mod postgres_tests {
 
         let wf_after = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get workflow after recovery");
         assert!(
@@ -10512,7 +11096,7 @@ mod postgres_tests {
 
         state
             .membership_cache
-            .insert((cid, channel_id, target.clone()), true);
+            .seed_member((cid, channel_id, target.clone()), true);
 
         let conn_id = uuid::Uuid::new_v4();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -10546,8 +11130,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-pre-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10560,7 +11143,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target.clone()))
+                .cached_member(&(cid, channel_id, target.clone()))
                 .is_some(),
             "pre-condition: membership cache entry must exist"
         );
@@ -10574,7 +11157,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10626,7 +11209,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target.clone()))
+                .cached_member(&(cid, channel_id, target.clone()))
                 .is_none(),
             "recovery must clear the membership cache for legacy kick row"
         );
@@ -10644,7 +11227,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10776,7 +11359,7 @@ mod postgres_tests {
 
         state
             .membership_cache
-            .insert((cid, channel_id, target.clone()), true);
+            .seed_member((cid, channel_id, target.clone()), true);
 
         let conn_id = uuid::Uuid::new_v4();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -10810,8 +11393,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-post-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10870,7 +11452,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target.clone()))
+                .cached_member(&(cid, channel_id, target.clone()))
                 .is_none(),
             "recovery must clear the membership cache for legacy kick row"
         );
@@ -10888,7 +11470,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10969,12 +11551,12 @@ mod postgres_tests {
         // 1. Seed the membership cache.
         state
             .membership_cache
-            .insert((cid, channel_id, target_pubkey.clone()), true);
+            .seed_member((cid, channel_id, target_pubkey.clone()), true);
 
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target_pubkey.clone()))
+                .cached_member(&(cid, channel_id, target_pubkey.clone()))
                 .is_some(),
             "pre-condition: membership cache entry must exist before kick side effects"
         );
@@ -11032,7 +11614,7 @@ mod postgres_tests {
         assert!(
             state
                 .membership_cache
-                .get(&(cid, channel_id, target_pubkey.clone()))
+                .cached_member(&(cid, channel_id, target_pubkey.clone()))
                 .is_none(),
             "membership cache must not contain a stale entry after kick side effects"
         );
@@ -11061,7 +11643,7 @@ mod postgres_tests {
             .expect("connect test database");
         let host = format!("direct-{}.example", Uuid::new_v4().simple());
         let community = buzz_db::Db::from_pool(pool.clone())
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create community")
             .id;
@@ -11376,7 +11958,7 @@ mod postgres_tests {
             assert_eq!((expiry, after), (None, mute), "{prior}");
             let restriction = state
                 .db
-                .moderation_restriction_state(community, &target)
+                .moderation_restriction_state(Scope::Home(community), &target)
                 .await
                 .unwrap();
             assert!(restriction.banned, "{prior}: ban must be in effect");
@@ -11392,7 +11974,7 @@ mod postgres_tests {
         let db_staff = [0x6bu8; 32];
         state
             .db
-            .upsert_relay_operator(&db_staff, "moderator", &[1u8; 32], true)
+            .upsert_relay_operator(Scope::Fleet, &db_staff, "moderator", &[1u8; 32], true)
             .await
             .unwrap();
         let targets = [test_operator_keys().public_key().to_bytes(), db_staff];
@@ -11472,6 +12054,43 @@ mod postgres_tests {
         assert_eq!(live, 0);
     }
 
+    /// An artifact revision is not admin-deletable: open NIP-AR syncs would
+    /// get no live signal (they see `op=delete` and kind 9005). The action
+    /// fails terminally and the head stays. Mutation: drop the kind check in
+    /// `execute_delete_with_marker` → 200 and the head is gone → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn direct_delete_refuses_artifact_revisions() {
+        let (pool, community, host, state) = direct_fixture().await;
+        let id = seed_signed_event(&pool, community, &test_operator_keys()).await;
+        sqlx::query("UPDATE events SET kind = 45010 WHERE community_id = $1")
+            .bind(community.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let path = format!("/events/{id}/delete?communityHost={host}");
+        let (status, body) = direct_post(
+            &state,
+            &path,
+            serde_json::json!({ "requestId": Uuid::new_v4() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body.to_string()
+                .contains("artifact revisions cannot be deleted"),
+            "{body}"
+        );
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE community_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 1);
+    }
+
     /// F1: attempt B passes the stored-action lookup, attempt A (same request)
     /// accepts and deletes, then B validates against a gone event. B must
     /// replay A (200), and a B carrying a different intent must get 409 —
@@ -11544,14 +12163,17 @@ mod postgres_tests {
         let target = [0x3du8; 32];
         let actor = test_operator_keys().public_key().to_bytes();
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
         state
             .db
-            .upsert_relay_operator(&target, "moderator", &actor, true)
+            .upsert_relay_operator(Scope::Fleet, &target, "moderator", &actor, true)
             .await
             .unwrap();
 
@@ -11570,7 +12192,7 @@ mod postgres_tests {
         assert_eq!(done.state, "succeeded");
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_some());
@@ -11601,7 +12223,7 @@ mod postgres_tests {
             // Retarget to the staff-authored event, channel-scoped so kick is valid.
             sqlx::query(
                 "WITH ch AS (INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-                 VALUES (gen_random_uuid(), $2, 'staff-guard', 'stream', 'open', $3) RETURNING id) \
+                 VALUES (gen_random_uuid(), $2, 'staff-guard-' || $1::uuid::text, 'stream', 'open', $3) RETURNING id) \
                  UPDATE moderation_reports SET channel_id = (SELECT id FROM ch), target_kind = 'event', \
                  target_pubkey = NULL, target_event_id = $4 WHERE id = $1",
             )
@@ -11738,7 +12360,10 @@ mod postgres_tests {
     async fn direct_delete_of_foreign_community_event_has_no_effect() {
         let (pool, community, host, state) = direct_fixture().await;
         let foreign = buzz_db::Db::from_pool(pool.clone())
-            .ensure_configured_community(&format!("foreign-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("foreign-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
@@ -11792,7 +12417,7 @@ mod postgres_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_some());
@@ -11880,8 +12505,12 @@ mod postgres_tests {
             let a = direct_input(community, rid, &actor, &target, Some("spam"));
             let b = direct_input(community, rid, &actor, &target, loser_reason);
             let (ra, rb) = tokio::join!(
-                state.db.claim_direct_action(&a),
-                state.db.claim_direct_action(&b)
+                state
+                    .db
+                    .claim_direct_action(Scope::Home(a.community_id), &a),
+                state
+                    .db
+                    .claim_direct_action(Scope::Home(b.community_id), &b)
             );
             let ids = |c: &DirectClaim| match c {
                 DirectClaim::Claimed(r) => ("claimed", Some(r.id)),
@@ -11914,7 +12543,11 @@ mod postgres_tests {
         let (actor, target) = (test_operator_keys().public_key().to_bytes(), [0x72u8; 32]);
         let mut input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
         input.actor_authority = "not_an_authority";
-        assert!(state.db.claim_direct_action(&input).await.is_err());
+        assert!(state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .is_err());
         assert_eq!(
             direct_effects(&pool, community).await.counts,
             (0, 0, 0, 0, 0)
@@ -11930,7 +12563,11 @@ mod postgres_tests {
         let (pool, community, _host, state) = direct_fixture().await;
         let (actor, target) = (test_operator_keys().public_key().to_bytes(), [0x73u8; 32]);
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, Some("spam"));
-        let ra::DirectClaim::Claimed(rec) = state.db.claim_direct_action(&input).await.unwrap()
+        let ra::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
@@ -12048,7 +12685,10 @@ mod postgres_tests {
     }
 
     /// A staff ban closes the target's open socket like a kind-9040 ban; a
-    /// staff timeout leaves the target connected.
+    /// staff timeout leaves the target connected. Both drop the community's
+    /// cached restriction rows, so the next request rereads the restriction.
+    /// Mutation: drop `invalidate_restrictions` from the enforcement
+    /// convergence point → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn direct_ban_disconnects_target_and_timeout_does_not() {
@@ -12056,6 +12696,19 @@ mod postgres_tests {
         let (banned, timed_out) = ([0x41u8; 32], [0x42u8; 32]);
         let banned_socket = live_socket(&state, community, &banned);
         let timed_out_socket = live_socket(&state, community, &timed_out);
+        let cached = |target: [u8; 32]| {
+            state
+                .restriction_cache
+                .entry(&(community, target.to_vec()))
+                .is_some()
+        };
+        let seed = |target: [u8; 32]| {
+            state.seed_restriction(
+                (community, target.to_vec()),
+                buzz_db::moderation::RestrictionState::default(),
+            )
+        };
+        seed(timed_out);
 
         let (status, body) = direct_post(
             &state,
@@ -12071,6 +12724,8 @@ mod postgres_tests {
             !timed_out_socket.is_cancelled(),
             "timeout must not disconnect"
         );
+        assert!(!cached(timed_out), "timeout must drop the cached row");
+        seed(banned);
 
         let (status, body) = direct_post(
             &state,
@@ -12083,6 +12738,7 @@ mod postgres_tests {
             banned_socket.is_cancelled(),
             "ban must close the target's socket"
         );
+        assert!(!cached(banned), "ban must drop the cached row");
         assert!(
             !timed_out_socket.is_cancelled(),
             "ban is scoped to its target"
@@ -12098,15 +12754,26 @@ mod postgres_tests {
         let target = [0x43u8; 32];
         let actor = test_operator_keys().public_key().to_bytes();
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
-        assert!(state.db.begin_enforcing_action(rec.id).await.unwrap());
+        assert!(state
+            .db
+            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .await
+            .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
+            .acquire_admin_action_lease(
+                Scope::Fleet,
+                rec.id,
+                chrono::Utc::now() + chrono::Duration::seconds(60),
+            )
             .await
             .unwrap()
         else {
@@ -12114,7 +12781,7 @@ mod postgres_tests {
         };
         assert!(state
             .db
-            .execute_ban_with_marker(rec.id, lease, community, &target, &actor, None)
+            .execute_ban_with_marker(Scope::Home(community), rec.id, lease, &target, &actor, None)
             .await
             .unwrap());
         // The driver "crashes" here: marker committed, lease left to expire.
@@ -12156,8 +12823,11 @@ mod postgres_tests {
         let actor = test_operator_keys().public_key().to_bytes();
         let rid = Uuid::new_v4();
         let input = direct_input(community, rid, &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
@@ -12199,15 +12869,26 @@ mod postgres_tests {
         let actor = test_operator_keys().public_key().to_bytes();
         let rid = Uuid::new_v4();
         let input = direct_input(community, rid, &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
-        assert!(state.db.begin_enforcing_action(rec.id).await.unwrap());
+        assert!(state
+            .db
+            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .await
+            .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
+            .acquire_admin_action_lease(
+                Scope::Fleet,
+                rec.id,
+                chrono::Utc::now() + chrono::Duration::seconds(60),
+            )
             .await
             .unwrap()
         else {
@@ -12228,14 +12909,14 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_none());
 
         state
             .db
-            .release_admin_action_lease(rec.id, lease)
+            .release_admin_action_lease(Scope::Fleet, rec.id, lease)
             .await
             .unwrap();
         let (status, done) = direct_post(&state, &path, body).await;
@@ -12267,8 +12948,11 @@ mod postgres_tests {
         delete.target_event_id = Some(&event);
 
         for input in [&timeout, &delete] {
-            let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-                state.db.claim_direct_action(input).await.unwrap()
+            let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+                .db
+                .claim_direct_action(Scope::Home(input.community_id), input)
+                .await
+                .unwrap()
             else {
                 panic!("fresh {} request must be claimed", input.action);
             };

@@ -10,18 +10,23 @@
 mod deletion;
 pub use deletion::WorkflowDeletionOutcome;
 
+#[cfg(test)]
+#[path = "workflow/reference_tests.rs"]
+mod reference_postgres_tests;
+
 use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use buzz_core::CommunityId;
 
 use crate::error::{DbError, Result};
-use crate::Db;
+use crate::store::reference_check;
+use crate::{Db, Scope};
 use buzz_datastore_tracing::datastore_span;
 
 // -- Token hashing ------------------------------------------------------------
@@ -192,6 +197,59 @@ pub struct WorkflowRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl WorkflowRecord {
+    /// The scope of this workflow's rows: its channel, or the community home
+    /// for a workflow with no channel.
+    pub fn scope(&self) -> Scope {
+        match self.channel_id {
+            Some(channel_id) => Scope::Channel(self.community_id, channel_id),
+            None => Scope::Home(self.community_id),
+        }
+    }
+}
+
+/// What caused a workflow run, recorded when the run is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunCause {
+    /// A signed event: the message, reaction or diff signer's pubkey.
+    Event(Vec<u8>),
+    /// A cron or interval timer.
+    Schedule,
+    /// A webhook call. The caller is unknown.
+    Webhook,
+    /// A manual trigger: the invoking pubkey.
+    Manual(Vec<u8>),
+}
+
+impl RunCause {
+    fn source(&self) -> &'static str {
+        match self {
+            Self::Event(_) => "event",
+            Self::Schedule => "schedule",
+            Self::Webhook => "webhook",
+            Self::Manual(_) => "manual",
+        }
+    }
+
+    fn pubkey(&self) -> Option<&[u8]> {
+        match self {
+            Self::Event(pubkey) | Self::Manual(pubkey) => Some(pubkey),
+            Self::Schedule | Self::Webhook => None,
+        }
+    }
+
+    /// Rebuild a stored cause. Missing or inconsistent values give `None`.
+    fn from_columns(source: Option<&str>, pubkey: Option<Vec<u8>>) -> Option<Self> {
+        match (source?, pubkey) {
+            ("event", Some(pubkey)) => Some(Self::Event(pubkey)),
+            ("manual", Some(pubkey)) => Some(Self::Manual(pubkey)),
+            ("schedule", None) => Some(Self::Schedule),
+            ("webhook", None) => Some(Self::Webhook),
+            _ => None,
+        }
+    }
+}
+
 /// A single execution of a workflow.
 #[derive(Debug, Clone)]
 pub struct WorkflowRunRecord {
@@ -217,6 +275,8 @@ pub struct WorkflowRunRecord {
     /// Serialized `TriggerContext` captured at workflow start.
     /// NULL for runs created before this column was added (backwards-compatible).
     pub trigger_context: Option<serde_json::Value>,
+    /// What caused this run. `None` for runs created before causes were recorded.
+    pub cause: Option<RunCause>,
     /// When execution began.
     pub started_at: Option<DateTime<Utc>>,
     /// When execution finished (success or failure).
@@ -274,10 +334,31 @@ pub struct ApprovalRecord {
     pub created_at: DateTime<Utc>,
 }
 
+// -- Reference checks ---------------------------------------------------------
+//
+// Every workflow-table reference is checked in the writing transaction with the
+// shared helpers in `store/reference_check.rs`. A concurrent delete of the
+// parent (which locks it `FOR UPDATE` first, see `workflow/deletion.rs`) either
+// waits for this transaction or runs first and makes the check fail.
+
+/// Check the parents a `workflows` row references: its owner, then its channel.
+async fn require_workflow_parents(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    owner_pubkey: &[u8],
+    channel_id: Option<Uuid>,
+) -> Result<()> {
+    reference_check::require_user(conn, community_id, owner_pubkey, "workflow owner user").await?;
+    reference_check::require_optional_channel(conn, community_id, channel_id).await
+}
+
 // -- Workflow CRUD ------------------------------------------------------------
 
 /// Insert a new workflow record. Returns the new workflow's UUID.
 /// New workflows start as `active` and `enabled = TRUE`.
+///
+/// The owner (`users`) and the channel, when set, must exist in `community_id`;
+/// otherwise this returns [`DbError::NotFound`] and writes nothing.
 ///
 /// NOTE: see the cache-invalidation note on [`update_workflow`]. The relay's
 /// creation path is [`upsert_workflow`] via event ingest. (No current callers.)
@@ -290,8 +371,15 @@ pub async fn create_workflow(
     definition_json: &str,
     definition_hash: &[u8],
 ) -> Result<Uuid> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let id = Uuid::new_v4();
 
+    require_workflow_parents(tx.conn(), community_id, owner_pubkey, channel_id).await?;
     sqlx::query(
         r#"
         INSERT INTO workflows
@@ -306,8 +394,9 @@ pub async fn create_workflow(
     .bind(channel_id)
     .bind(definition_json)
     .bind(definition_hash)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
+    tx.commit().await?;
 
     Ok(id)
 }
@@ -317,6 +406,10 @@ pub async fn create_workflow(
 /// Updates are allowed only when the existing row has the same owner and
 /// channel. That keeps a learned workflow UUID from becoming a cross-user or
 /// cross-channel overwrite primitive while still making retries idempotent.
+///
+/// The owner (`users`) and the channel, when set, must exist in `community_id`
+/// or this returns [`DbError::NotFound`] and writes nothing. That check runs
+/// first, so a missing parent wins over the owner/channel mismatch rejection.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_workflow(
     pool: &PgPool,
@@ -328,6 +421,13 @@ pub async fn upsert_workflow(
     definition_json: &str,
     definition_hash: &[u8],
 ) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    require_workflow_parents(tx.conn(), community_id, owner_pubkey, channel_id).await?;
     let row = sqlx::query(
         r#"
         INSERT INTO workflows
@@ -350,8 +450,9 @@ pub async fn upsert_workflow(
     .bind(channel_id)
     .bind(definition_json)
     .bind(definition_hash)
-    .fetch_optional(pool)
+    .fetch_optional(tx.conn())
     .await?;
+    tx.commit().await?;
 
     if row.is_none() {
         return Err(DbError::AccessDenied(format!(
@@ -463,6 +564,7 @@ pub async fn list_enabled_channel_workflows(
 /// event-triggered workflows that the cron loop would immediately discard.
 /// Results are bounded to [`LIST_MAX_LIMIT`] rows.
 pub async fn list_all_enabled_workflows(pool: &PgPool) -> Result<Vec<WorkflowRecord>> {
+    // scope-lint: fleet: the cron scheduler lists scheduled workflows in every community
     let rows = sqlx::query(
         r#"
         SELECT w.id, w.community_id, w.name, w.owner_pubkey, w.channel_id, w.definition, w.definition_hash,
@@ -501,18 +603,32 @@ pub async fn list_all_enabled_workflows(pool: &PgPool) -> Result<Vec<WorkflowRec
 /// would fan a single claim across every community holding that UUID. Binding
 /// `(community_id, id)` confines the claim — and its `SELECT`/`INSERT` row — to
 /// exactly the intended tenant.
+///
+/// The `SELECT` locks the workflow row `FOR KEY SHARE`, the lock a foreign key
+/// check takes on insert. A workflow delete locks the row `FOR UPDATE` before it
+/// removes the workflow's fires, so a claim either commits first (and the delete
+/// removes its fire) or waits for the delete and then finds no workflow, so it
+/// inserts nothing and returns `None`. Without the lock the claim could insert
+/// after the delete removed the fires, leaving an orphan fire row.
 pub async fn claim_scheduled_workflow_fire(
     pool: &PgPool,
     community_id: CommunityId,
     workflow_id: Uuid,
     scheduled_for: DateTime<Utc>,
 ) -> Result<Option<ScheduledWorkflowFireClaim>> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let row = sqlx::query(
         r#"
         INSERT INTO scheduled_workflow_fires (community_id, workflow_id, scheduled_for)
         SELECT w.community_id, w.id, $3
         FROM workflows w
         WHERE w.community_id = $1 AND w.id = $2
+        FOR KEY SHARE OF w
         ON CONFLICT (community_id, workflow_id, scheduled_for) DO NOTHING
         RETURNING community_id, workflow_id, scheduled_for, claimed_at
         "#,
@@ -520,8 +636,9 @@ pub async fn claim_scheduled_workflow_fire(
     .bind(community_id.as_uuid())
     .bind(workflow_id)
     .bind(scheduled_for)
-    .fetch_optional(pool)
+    .fetch_optional(tx.conn())
     .await?;
+    tx.commit().await?;
 
     row.map(|row| {
         let community_id: Uuid = row.try_get("community_id")?;
@@ -568,6 +685,11 @@ pub async fn latest_scheduled_workflow_fire(
 /// boundary. If run creation succeeds, callers should attach the run id before
 /// spawning execution. If run creation fails, leaving `workflow_run_id` NULL is
 /// intentional: the schedule instant was claimed and must not duplicate later.
+///
+/// Returns `false` when no unlinked claim matches, or the run is missing or
+/// belongs to another workflow. A link stays inside one workflow, so workflow
+/// delete, which removes that workflow's fires and runs together, never leaves
+/// a fire naming a deleted run.
 pub async fn attach_scheduled_workflow_run(
     pool: &PgPool,
     community_id: CommunityId,
@@ -575,6 +697,12 @@ pub async fn attach_scheduled_workflow_run(
     scheduled_for: DateTime<Utc>,
     workflow_run_id: Uuid,
 ) -> Result<bool> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let result = sqlx::query(
         r#"
         UPDATE scheduled_workflow_fires
@@ -583,14 +711,19 @@ pub async fn attach_scheduled_workflow_run(
           AND workflow_id = $2
           AND scheduled_for = $3
           AND workflow_run_id IS NULL
+          AND EXISTS (
+              SELECT 1 FROM workflow_runs
+              WHERE community_id = $1 AND workflow_id = $2 AND id = $4
+          )
         "#,
     )
     .bind(community_id.as_uuid())
     .bind(workflow_id)
     .bind(scheduled_for)
     .bind(workflow_run_id)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
+    tx.commit().await?;
 
     Ok(result.rows_affected() == 1)
 }
@@ -606,18 +739,32 @@ pub async fn prune_scheduled_workflow_fires_before(
     pool: &PgPool,
     older_than: DateTime<Utc>,
 ) -> Result<u64> {
-    let result = sqlx::query(
-        r#"
-        DELETE FROM scheduled_workflow_fires
-        WHERE claimed_at < $1
-          AND community_write_allowed(community_id)
-        "#,
+    // scope-lint: fleet: finds the communities to prune; deletes run per community
+    let communities: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT community_id FROM scheduled_workflow_fires WHERE claimed_at < $1",
     )
     .bind(older_than)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-
-    Ok(result.rows_affected())
+    let deleted = crate::sweep_admitted_communities(
+        pool,
+        communities,
+        crate::observability::WriterOperation::Maintenance,
+        "scheduled_workflow_fire_prune",
+        |id, mut tx| async move {
+            let result = sqlx::query(
+                "DELETE FROM scheduled_workflow_fires WHERE community_id = $1 AND claimed_at < $2",
+            )
+            .bind(id)
+            .bind(older_than)
+            .execute(tx.conn())
+            .await?;
+            tx.commit().await?;
+            Ok(result.rows_affected())
+        },
+    )
+    .await;
+    Ok(deleted.into_iter().sum())
 }
 
 /// Update a workflow's name, definition, and definition_hash.
@@ -634,6 +781,12 @@ pub async fn update_workflow(
     definition_json: &str,
     definition_hash: &[u8],
 ) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let affected = sqlx::query(
         r#"
         UPDATE workflows
@@ -646,9 +799,10 @@ pub async fn update_workflow(
     .bind(definition_hash)
     .bind(community_id.as_uuid())
     .bind(id)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     if affected == 0 {
         return Err(DbError::NotFound(format!("workflow {id}")));
@@ -666,6 +820,12 @@ pub async fn update_workflow_status(
     id: Uuid,
     status: WorkflowStatus,
 ) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let affected = sqlx::query(
         r#"
         UPDATE workflows
@@ -676,9 +836,10 @@ pub async fn update_workflow_status(
     .bind(status.to_string())
     .bind(community_id.as_uuid())
     .bind(id)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     if affected == 0 {
         return Err(DbError::NotFound(format!("workflow {id}")));
@@ -696,6 +857,12 @@ pub async fn set_workflow_enabled(
     id: Uuid,
     enabled: bool,
 ) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let affected = sqlx::query(
         r#"
         UPDATE workflows
@@ -706,9 +873,10 @@ pub async fn set_workflow_enabled(
     .bind(enabled)
     .bind(community_id.as_uuid())
     .bind(id)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     if affected == 0 {
         return Err(DbError::NotFound(format!("workflow {id}")));
@@ -729,6 +897,12 @@ pub async fn disable_workflows_for_owner_in_channel(
     channel_id: Uuid,
     owner_pubkey: &[u8],
 ) -> Result<u64> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let affected = sqlx::query(
         r#"
         UPDATE workflows
@@ -739,9 +913,10 @@ pub async fn disable_workflows_for_owner_in_channel(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(owner_pubkey)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     Ok(affected)
 }
@@ -753,11 +928,16 @@ pub async fn disable_workflows_for_owner_in_channel(
 /// so the disable executes on the fence's own connection, avoiding a second
 /// pool acquisition while the fence holds one connection.
 pub async fn disable_workflows_for_owner_in_channel_on_conn(
-    conn: &mut PgConnection,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     channel_id: Uuid,
     owner_pubkey: &[u8],
 ) -> Result<u64> {
+    if tx.community() != community_id {
+        return Err(DbError::AccessDenied(
+            "workflow write community mismatch".into(),
+        ));
+    }
     let affected = sqlx::query(
         r#"
         UPDATE workflows
@@ -768,61 +948,11 @@ pub async fn disable_workflows_for_owner_in_channel_on_conn(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(owner_pubkey)
-    .execute(&mut *conn)
+    .execute(tx.conn())
     .await?
     .rows_affected();
 
     Ok(affected)
-}
-
-/// Delete a workflow and all its runs/approvals (CASCADE).
-///
-/// NOTE: see the cache-invalidation note on [`update_workflow`]. The relay's
-/// deletion path uses [`delete_workflow_for_owner`], which returns the
-/// `channel_id` needed for invalidation. (No current callers.)
-pub async fn delete_workflow(pool: &PgPool, community_id: CommunityId, id: Uuid) -> Result<()> {
-    let affected = sqlx::query("DELETE FROM workflows WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(id)
-        .execute(pool)
-        .await?
-        .rows_affected();
-
-    if affected == 0 {
-        return Err(DbError::NotFound(format!("workflow {id}")));
-    }
-    Ok(())
-}
-
-/// Delete a workflow only when it belongs to `owner_pubkey`.
-///
-/// Used by event-driven deletion paths where the workflow UUID is attacker
-/// controlled. Keeping the owner predicate in the DELETE statement avoids a
-/// check-then-delete race and ensures a caller cannot delete another user's
-/// workflow just by learning its UUID.
-///
-/// Returns the deleted workflow's `channel_id` so the caller can invalidate
-/// the per-channel trigger cache without a separate lookup.
-pub async fn delete_workflow_for_owner(
-    pool: &PgPool,
-    community_id: CommunityId,
-    id: Uuid,
-    owner_pubkey: &[u8],
-) -> Result<Option<Uuid>> {
-    let row = sqlx::query(
-        "DELETE FROM workflows WHERE community_id = $1 AND id = $2 AND owner_pubkey = $3 \
-         RETURNING channel_id",
-    )
-    .bind(community_id.as_uuid())
-    .bind(id)
-    .bind(owner_pubkey)
-    .fetch_optional(pool)
-    .await?;
-
-    match row {
-        Some(row) => Ok(row.try_get("channel_id")?),
-        None => Err(DbError::NotFound(format!("workflow {id}"))),
-    }
 }
 
 // -- Workflow Run CRUD --------------------------------------------------------
@@ -832,20 +962,32 @@ pub async fn delete_workflow_for_owner(
 /// `trigger_context` is the serialized `TriggerContext` for this run. It is stored
 /// so that post-approval resume steps can restore the original trigger data and
 /// correctly resolve `{{trigger.*}}` template variables.
+///
+/// The workflow must exist in `community_id`; otherwise this returns
+/// [`DbError::NotFound`] and writes nothing.
 pub async fn create_workflow_run(
     pool: &PgPool,
     community_id: CommunityId,
     workflow_id: Uuid,
     trigger_event_id: Option<&[u8]>,
     trigger_context: Option<&serde_json::Value>,
+    cause: &RunCause,
 ) -> Result<Uuid> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let id = Uuid::new_v4();
 
+    reference_check::require_workflow(tx.conn(), community_id, workflow_id).await?;
     sqlx::query(
         r#"
         INSERT INTO workflow_runs
-            (community_id, id, workflow_id, status, trigger_event_id, current_step, execution_trace, trigger_context)
-        VALUES ($1, $2, $3, 'pending', $4, 0, '[]', $5)
+            (community_id, id, workflow_id, status, trigger_event_id, current_step, execution_trace,
+             trigger_context, cause_source, cause_pubkey)
+        VALUES ($1, $2, $3, 'pending', $4, 0, '[]', $5, $6, $7)
         "#,
     )
     .bind(community_id.as_uuid())
@@ -853,8 +995,11 @@ pub async fn create_workflow_run(
     .bind(workflow_id)
     .bind(trigger_event_id)
     .bind(trigger_context)
-    .execute(pool)
+    .bind(cause.source())
+    .bind(cause.pubkey())
+    .execute(tx.conn())
     .await?;
+    tx.commit().await?;
 
     Ok(id)
 }
@@ -868,7 +1013,8 @@ pub async fn get_workflow_run(
     let row = sqlx::query(
         r#"
         SELECT community_id, id, workflow_id, status::text AS status, trigger_event_id, current_step,
-               execution_trace, trigger_context, started_at, completed_at, error_message, error_code, created_at
+               execution_trace, trigger_context, cause_source, cause_pubkey, started_at, completed_at,
+               error_message, error_code, created_at
         FROM workflow_runs
         WHERE community_id = $1 AND id = $2
         "#,
@@ -900,7 +1046,8 @@ pub async fn list_workflow_runs_page(
     let rows = sqlx::query(
         r#"
         SELECT community_id, id, workflow_id, status::text AS status, trigger_event_id, current_step,
-               execution_trace, trigger_context, started_at, completed_at, error_message, error_code, created_at
+               execution_trace, trigger_context, cause_source, cause_pubkey, started_at, completed_at,
+               error_message, error_code, created_at
         FROM workflow_runs
         WHERE community_id = $1 AND workflow_id = $2
           AND (
@@ -957,6 +1104,12 @@ pub async fn update_workflow_run(
     trace: &serde_json::Value,
     failure: Option<WorkflowRunFailure<'_>>,
 ) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let status_str = status.to_string();
     let (error_code, error) = failure
         .map(|failure| (Some(failure.code), Some(failure.message)))
@@ -985,9 +1138,10 @@ pub async fn update_workflow_run(
     .bind(&status_str) // for completed_at CASE
     .bind(community_id.as_uuid())
     .bind(id)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     if affected == 0 {
         return Err(DbError::NotFound(format!("workflow_run {id}")));
@@ -999,8 +1153,6 @@ pub async fn update_workflow_run(
 
 /// Parameters for creating a new approval request.
 pub struct CreateApprovalParams<'a> {
-    /// Server-resolved community that owns the workflow/run this approval gates.
-    pub community_id: CommunityId,
     /// Raw approval token (will be hashed before storage).
     pub token: &'a str,
     /// The workflow this approval belongs to.
@@ -1021,9 +1173,15 @@ pub struct CreateApprovalParams<'a> {
 ///
 /// The `token` parameter is the raw (plaintext) token. It is hashed with
 /// SHA-256 before storage so the DB never holds the raw value.
-pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) -> Result<()> {
+///
+/// Both the workflow and the run must exist in `community_id`; otherwise this
+/// returns [`DbError::NotFound`] and writes nothing.
+pub async fn create_approval(
+    pool: &PgPool,
+    community_id: CommunityId,
+    params: CreateApprovalParams<'_>,
+) -> Result<()> {
     let CreateApprovalParams {
-        community_id,
         token,
         workflow_id,
         run_id,
@@ -1033,7 +1191,15 @@ pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) ->
         expires_at,
     } = params;
     let token_hash = hash_approval_token(token);
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
 
+    reference_check::require_workflow(tx.conn(), community_id, workflow_id).await?;
+    reference_check::require_workflow_run(tx.conn(), community_id, run_id).await?;
     sqlx::query(
         r#"
         INSERT INTO workflow_approvals
@@ -1049,8 +1215,9 @@ pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) ->
     .bind(step_index)
     .bind(approver_spec)
     .bind(expires_at)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
+    tx.commit().await?;
 
     Ok(())
 }
@@ -1170,6 +1337,12 @@ pub async fn update_approval_by_stored_hash(
     approver_pubkey: Option<&[u8]>,
     note: Option<&str>,
 ) -> Result<bool> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
     let status_str = status.to_string();
     let affected = sqlx::query(
         r#"
@@ -1189,9 +1362,10 @@ pub async fn update_approval_by_stored_hash(
     .bind(&status_str) // for denied_at CASE
     .bind(community_id.as_uuid())
     .bind(token_hash)
-    .execute(pool)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     Ok(affected > 0)
 }
@@ -1241,6 +1415,10 @@ fn row_to_run_record(row: sqlx::postgres::PgRow) -> Result<WorkflowRunRecord> {
         current_step: row.try_get("current_step")?,
         execution_trace: row.try_get("execution_trace")?,
         trigger_context: row.try_get("trigger_context")?,
+        cause: RunCause::from_columns(
+            row.try_get::<Option<String>, _>("cause_source")?.as_deref(),
+            row.try_get("cause_pubkey")?,
+        ),
         started_at: row.try_get("started_at")?,
         completed_at: row.try_get("completed_at")?,
         error_message: row.try_get("error_message")?,
@@ -1302,57 +1480,77 @@ pub async fn find_by_owner_and_name(
 
 // -- Run and approval Db API --------------------------------------------------
 
+// Runs and approvals have no `channel_id` column, so calls keyed by a
+// workflow, run or approval id find their rows from the community alone.
+// They take any community scope: the caller passes the workflow's
+// [`Scope::Channel`] when it knows it, else [`Scope::Community`]. These are
+// cross-scope calls until a later change adds `channel_id` to those rows.
 impl Db {
     /// Create a new workflow run.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id; the run has no
+    /// channel column).
     #[datastore_span(name = "create_workflow_run", system = "postgresql")]
     pub async fn create_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         trigger_event_id: Option<&[u8]>,
         trigger_context: Option<&serde_json::Value>,
+        cause: &RunCause,
     ) -> Result<Uuid> {
+        let community_id = scope.community_key()?;
         crate::workflow::create_workflow_run(
             &self.pool,
             community_id,
             workflow_id,
             trigger_event_id,
             trigger_context,
+            cause,
         )
         .await
     }
 
     /// Fetch a single workflow run, scoped to its community.
+    ///
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "get_workflow_run", system = "postgresql")]
     pub async fn get_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
     ) -> Result<crate::workflow::WorkflowRunRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_workflow_run(&self.pool, community_id, id).await
     }
 
     /// List runs for a workflow.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs", system = "postgresql")]
     pub async fn list_workflow_runs(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         limit: i64,
     ) -> Result<Vec<crate::workflow::WorkflowRunRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::list_workflow_runs(&self.pool, community_id, workflow_id, limit).await
     }
 
     /// List one keyset-paginated page of workflow runs.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs_page", system = "postgresql")]
     pub async fn list_workflow_runs_page(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         before: Option<chrono::DateTime<chrono::Utc>>,
         before_id: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<crate::workflow::WorkflowRunRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::list_workflow_runs_page(
             &self.pool,
             community_id,
@@ -1365,16 +1563,19 @@ impl Db {
     }
 
     /// Update a workflow run's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "update_workflow_run", system = "postgresql")]
     pub async fn update_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         status: crate::workflow::RunStatus,
         current_step: i32,
         trace: &serde_json::Value,
         failure: Option<crate::workflow::WorkflowRunFailure<'_>>,
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow_run(
             &self.pool,
             community_id,
@@ -1388,55 +1589,72 @@ impl Db {
     }
 
     /// Create an approval request.
+    ///
+    /// Scope: any community scope (the workflow and run it gates fix the
+    /// community; the approval has no channel column).
     #[datastore_span(name = "create_approval", system = "postgresql")]
     pub async fn create_approval(
         &self,
+        scope: Scope,
         params: crate::workflow::CreateApprovalParams<'_>,
     ) -> Result<()> {
-        crate::workflow::create_approval(&self.pool, params).await
+        let community_id = scope.community_key()?;
+        crate::workflow::create_approval(&self.pool, community_id, params).await
     }
 
     /// Fetch an approval by raw token.
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval", system = "postgresql")]
     pub async fn get_approval(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token: &str,
     ) -> Result<crate::workflow::ApprovalRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_approval(&self.pool, community_id, token).await
     }
 
     /// Fetch an approval by its already-hashed token (no re-hashing).
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval_by_stored_hash", system = "postgresql")]
     pub async fn get_approval_by_stored_hash(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
     ) -> Result<crate::workflow::ApprovalRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_approval_by_stored_hash(&self.pool, community_id, token_hash).await
     }
 
     /// Fetch all approvals for a workflow run.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow and run id).
     #[datastore_span(name = "get_run_approvals", system = "postgresql")]
     pub async fn get_run_approvals(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: uuid::Uuid,
         run_id: uuid::Uuid,
     ) -> Result<Vec<crate::workflow::ApprovalRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_run_approvals(&self.pool, community_id, workflow_id, run_id).await
     }
 
     /// Update an approval's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval", system = "postgresql")]
     pub async fn update_approval(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token: &str,
         status: crate::workflow::ApprovalStatus,
         approver_pubkey: Option<&[u8]>,
         note: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_approval(
             &self.pool,
             community_id,
@@ -1449,15 +1667,18 @@ impl Db {
     }
 
     /// Update an approval by its already-hashed token (no re-hashing).
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval_by_stored_hash", system = "postgresql")]
     pub async fn update_approval_by_stored_hash(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
         status: crate::workflow::ApprovalStatus,
         approver_pubkey: Option<&[u8]>,
         note: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_approval_by_stored_hash(
             &self.pool,
             community_id,
@@ -1474,16 +1695,21 @@ impl Db {
 
 impl Db {
     /// Create a new workflow.
+    ///
+    /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
+    /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]).
     #[datastore_span(name = "create_workflow", system = "postgresql")]
     pub async fn create_workflow(
         &self,
-        community_id: CommunityId,
-        channel_id: Option<Uuid>,
+        scope: Scope,
         owner_pubkey: &[u8],
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<Uuid> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::workflow::create_workflow(
             &self.pool,
             community_id,
@@ -1497,18 +1723,24 @@ impl Db {
     }
 
     /// Insert or update a workflow using its NIP-33 `d`-tag UUID.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
+    /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]), and it checks the workflow id across the whole
+    /// community. An id already stored in another channel, or for another
+    /// owner, returns `AccessDenied` and leaves that row unchanged.
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
     pub async fn upsert_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
-        channel_id: Option<Uuid>,
         owner_pubkey: &[u8],
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::workflow::upsert_workflow(
             &self.pool,
             community_id,
@@ -1523,41 +1755,57 @@ impl Db {
     }
 
     /// Fetch a single workflow by ID, scoped to its community.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
+    /// the workflow's [`Scope::Channel`] when it knows it, else
+    /// [`Scope::Community`].
     #[datastore_span(name = "get_workflow", system = "postgresql")]
     pub async fn get_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
     ) -> Result<crate::workflow::WorkflowRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_workflow(&self.pool, community_id, id).await
     }
 
     /// List workflows for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "list_channel_workflows", system = "postgresql")]
     pub async fn list_channel_workflows(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::list_channel_workflows(&self.pool, community_id, channel_id, limit, offset)
             .await
     }
 
     /// List active, enabled workflows for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "list_enabled_channel_workflows", system = "postgresql")]
     pub async fn list_enabled_channel_workflows(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
     ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::list_enabled_channel_workflows(&self.pool, community_id, channel_id).await
     }
 
     /// List all active, enabled schedule-triggered workflows.
+    ///
+    /// Scope: [`Scope::Fleet`]. The cron scan reads every community until
+    /// per-shard due queues exist.
     #[datastore_span(name = "list_all_enabled_workflows", system = "postgresql")]
-    pub async fn list_all_enabled_workflows(&self) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+    pub async fn list_all_enabled_workflows(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        scope.fleet_key()?;
         crate::workflow::list_all_enabled_workflows(&self.pool).await
     }
 
@@ -1565,17 +1813,22 @@ impl Db {
     ///
     /// Returns `Some` only for the first pod to claim `(community_id,
     /// workflow_id, scheduled_for)`; all other pods must skip creating a run.
-    /// `community_id` is server provenance (the workflow row's own community
-    /// from the scheduler scan), never client-supplied — `workflows` is keyed
-    /// `(community_id, id)`, so the claim must bind both to avoid fanning
-    /// across communities that share the workflow UUID.
+    /// The scope's community is server provenance (the workflow row's own
+    /// community from the scheduler scan), never client-supplied — `workflows`
+    /// is keyed `(community_id, id)`, so the claim must bind both to avoid
+    /// fanning across communities that share the workflow UUID.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
+    /// the workflow's [`Scope::Channel`] when it has one, else
+    /// [`Scope::Home`].
     #[datastore_span(name = "claim_scheduled_workflow_fire", system = "postgresql")]
     pub async fn claim_scheduled_workflow_fire(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         scheduled_for: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<crate::workflow::ScheduledWorkflowFireClaim>> {
+        let community_id = scope.community_key()?;
         crate::workflow::claim_scheduled_workflow_fire(
             &self.pool,
             community_id,
@@ -1586,24 +1839,30 @@ impl Db {
     }
 
     /// Fetch the latest claimed schedule instant for interval trigger anchoring.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "latest_scheduled_workflow_fire", system = "postgresql")]
     pub async fn latest_scheduled_workflow_fire(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let community_id = scope.community_key()?;
         crate::workflow::latest_scheduled_workflow_fire(&self.pool, community_id, workflow_id).await
     }
 
     /// Attach the workflow run id created from a won scheduled-fire claim.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "attach_scheduled_workflow_run", system = "postgresql")]
     pub async fn attach_scheduled_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         scheduled_for: chrono::DateTime<chrono::Utc>,
         workflow_run_id: Uuid,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::attach_scheduled_workflow_run(
             &self.pool,
             community_id,
@@ -1615,24 +1874,31 @@ impl Db {
     }
 
     /// Delete old scheduled workflow fire claims before a retention cutoff.
+    ///
+    /// Scope: [`Scope::Fleet`]. The prune spans every community.
     #[datastore_span(name = "prune_scheduled_workflow_fires_before", system = "postgresql")]
     pub async fn prune_scheduled_workflow_fires_before(
         &self,
+        scope: Scope,
         older_than: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64> {
+        scope.fleet_key()?;
         crate::workflow::prune_scheduled_workflow_fires_before(&self.pool, older_than).await
     }
 
     /// Update a workflow's name, definition, and hash.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow", system = "postgresql")]
     pub async fn update_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow(
             &self.pool,
             community_id,
@@ -1645,36 +1911,39 @@ impl Db {
     }
 
     /// Update a workflow's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow_status", system = "postgresql")]
     pub async fn update_workflow_status(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         status: crate::workflow::WorkflowStatus,
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow_status(&self.pool, community_id, id, status).await
     }
 
     /// Enable or disable a workflow.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "set_workflow_enabled", system = "postgresql")]
-    pub async fn set_workflow_enabled(
-        &self,
-        community_id: CommunityId,
-        id: Uuid,
-        enabled: bool,
-    ) -> Result<()> {
+    pub async fn set_workflow_enabled(&self, scope: Scope, id: Uuid, enabled: bool) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::set_workflow_enabled(&self.pool, community_id, id, enabled).await
     }
 
     /// Disable all of an owner's workflows in a channel (SEC-006, on
     /// membership loss). Returns the number of workflows disabled.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "disable_workflows_for_owner_in_channel", system = "postgresql")]
     pub async fn disable_workflows_for_owner_in_channel(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         owner_pubkey: &[u8],
     ) -> Result<u64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::disable_workflows_for_owner_in_channel(
             &self.pool,
             community_id,
@@ -1684,33 +1953,19 @@ impl Db {
         .await
     }
 
-    /// Delete a workflow and all its runs/approvals.
-    #[datastore_span(name = "delete_workflow", system = "postgresql")]
-    pub async fn delete_workflow(&self, community_id: CommunityId, id: Uuid) -> Result<()> {
-        crate::workflow::delete_workflow(&self.pool, community_id, id).await
-    }
-
-    /// Delete a workflow only when it belongs to the provided owner.
-    /// Returns the deleted workflow's `channel_id`.
-    #[datastore_span(name = "delete_workflow_for_owner", system = "postgresql")]
-    pub async fn delete_workflow_for_owner(
-        &self,
-        community_id: CommunityId,
-        id: Uuid,
-        owner_pubkey: &[u8],
-    ) -> Result<Option<Uuid>> {
-        crate::workflow::delete_workflow_for_owner(&self.pool, community_id, id, owner_pubkey).await
-    }
-
     /// Find a workflow by owner pubkey and name within a community. Used for
     /// NIP-09 a-tag deletion where the d-tag is the workflow name (not UUID).
+    ///
+    /// Scope: any community scope (cross-scope lookup by owner and name; the workflow's
+    /// channel is not known yet). The caller passes [`Scope::Community`].
     #[datastore_span(name = "find_workflow_by_owner_and_name", system = "postgresql")]
     pub async fn find_workflow_by_owner_and_name(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         name: &str,
     ) -> Result<Option<crate::workflow::WorkflowRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::find_by_owner_and_name(&self.pool, community_id, owner_pubkey, name).await
     }
 }
@@ -1719,6 +1974,30 @@ impl Db {
 
 #[cfg(test)]
 mod postgres_tests {
+    #[test]
+    fn stored_cause_requires_a_consistent_source_and_pubkey() {
+        let pubkey = vec![1u8; 32];
+        assert_eq!(
+            RunCause::from_columns(Some("event"), Some(pubkey.clone())),
+            Some(RunCause::Event(pubkey.clone()))
+        );
+        assert_eq!(
+            RunCause::from_columns(Some("schedule"), None),
+            Some(RunCause::Schedule)
+        );
+        for (source, key) in [
+            (Some("event"), None),
+            (Some("manual"), None),
+            (Some("schedule"), Some(pubkey.clone())),
+            (Some("webhook"), Some(pubkey.clone())),
+            (Some("unknown"), None),
+            (None, Some(pubkey.clone())),
+            (None, None),
+        ] {
+            assert_eq!(RunCause::from_columns(source, key), None, "{source:?}");
+        }
+    }
+
     use super::*;
     use chrono::TimeZone;
 
@@ -1961,6 +2240,7 @@ mod postgres_tests {
                 { "step": "s1", "status": "completed" }
             ]),
             trigger_context: None,
+            cause: None,
             started_at: Some(now),
             completed_at: None,
             error_message: None,
@@ -1990,6 +2270,7 @@ mod postgres_tests {
             current_step: 0,
             execution_trace: serde_json::json!([]),
             trigger_context: None,
+            cause: None,
             started_at: None,
             completed_at: None,
             error_message: None,
@@ -2014,6 +2295,7 @@ mod postgres_tests {
             current_step: 1,
             execution_trace: serde_json::json!([]),
             trigger_context: None,
+            cause: None,
             started_at: Some(now),
             completed_at: Some(now),
             error_message: Some("step timeout exceeded".to_owned()),
@@ -2046,6 +2328,7 @@ mod postgres_tests {
             current_step: 2,
             execution_trace: trace.clone(),
             trigger_context: None,
+            cause: None,
             started_at: Some(now),
             completed_at: Some(now),
             error_message: None,
@@ -2069,6 +2352,7 @@ mod postgres_tests {
             current_step: 0,
             execution_trace: serde_json::json!([]),
             trigger_context: None,
+            cause: None,
             started_at: None,
             completed_at: None,
             error_message: None,
@@ -2412,9 +2696,16 @@ mod postgres_tests {
             .expect("claim wins");
 
         // Create the run the won claim is responsible for, then attach it.
-        let run_id = create_workflow_run(&pool, community, workflow_id, None, None)
-            .await
-            .expect("create run ok");
+        let run_id = create_workflow_run(
+            &pool,
+            community,
+            workflow_id,
+            None,
+            None,
+            &RunCause::Schedule,
+        )
+        .await
+        .expect("create run ok");
 
         let attached =
             attach_scheduled_workflow_run(&pool, community, workflow_id, scheduled_for, run_id)
@@ -2441,9 +2732,16 @@ mod postgres_tests {
 
         // A second attach is a no-op: the `workflow_run_id IS NULL` guard means
         // an already-linked claim is never re-pointed to a different run.
-        let other_run = create_workflow_run(&pool, community, workflow_id, None, None)
-            .await
-            .expect("create second run ok");
+        let other_run = create_workflow_run(
+            &pool,
+            community,
+            workflow_id,
+            None,
+            None,
+            &RunCause::Schedule,
+        )
+        .await
+        .expect("create second run ok");
         let reattached =
             attach_scheduled_workflow_run(&pool, community, workflow_id, scheduled_for, other_run)
                 .await
@@ -2452,6 +2750,50 @@ mod postgres_tests {
             !reattached,
             "attach must not overwrite an already-linked claim row"
         );
+    }
+
+    /// A claim for workflow B cannot point at A's run. Such a link has a valid
+    /// run FK but would block A's explicit run delete with no FK action.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn attach_rejects_run_from_another_workflow() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let (workflow_a, _) = make_workflow_in(&pool, community).await;
+        let (workflow_b, _) = make_workflow_in(&pool, community).await;
+        let scheduled_for = Utc.with_ymd_and_hms(2026, 6, 27, 0, 3, 0).unwrap();
+        claim_scheduled_workflow_fire(&pool, community, workflow_b, scheduled_for)
+            .await
+            .expect("claim B")
+            .expect("claim wins");
+        let run_a = create_workflow_run(
+            &pool,
+            community,
+            workflow_a,
+            None,
+            None,
+            &RunCause::Schedule,
+        )
+        .await
+        .expect("create A run");
+
+        assert!(
+            !attach_scheduled_workflow_run(&pool, community, workflow_b, scheduled_for, run_a)
+                .await
+                .expect("reject cross-workflow link"),
+            "B's fire must not reference A's run"
+        );
+        let linked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM scheduled_workflow_fires \
+             WHERE community_id = $1 AND workflow_id = $2 AND scheduled_for = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(workflow_b)
+        .bind(scheduled_for)
+        .fetch_one(&pool)
+        .await
+        .expect("read B fire");
+        assert_eq!(linked, None);
     }
 
     /// Documents the retention-vs-interval coupling Sami flagged for §5c:
@@ -2656,9 +2998,9 @@ mod postgres_tests {
     }
 
     /// Issue 4 (workflow lifecycle): deleting `A/id` must not delete `B/id`
-    /// when both communities hold the same workflow UUID. Pre-fix
-    /// `delete_workflow` predicated only on `id`, so a NIP-09 a-tag deletion in
-    /// one community would erase the colliding workflow in every community.
+    /// when both communities hold the same workflow UUID. Pre-fix the workflow
+    /// delete predicated only on `id`, so a NIP-09 a-tag deletion in one
+    /// community would erase the colliding workflow in every community.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn workflow_delete_is_confined_to_its_community() {
@@ -2684,7 +3026,13 @@ mod postgres_tests {
         )
         .await;
 
-        delete_workflow(&pool, community_a, shared_workflow_id)
+        crate::Db::from_pool(pool.clone())
+            .delete_workflow_by_coordinate(
+                Scope::Community(community_a),
+                &[0xb2; 32],
+                &shared_workflow_id.to_string(),
+                chrono::Utc::now().timestamp(),
+            )
             .await
             .expect("delete A's workflow");
 
@@ -2722,19 +3070,33 @@ mod postgres_tests {
         insert_workflow_with_ids(&pool, community_a, workflow_id, channel_id, "wf-A").await;
         insert_workflow_with_ids(&pool, community_b, workflow_id, Uuid::new_v4(), "wf-B").await;
 
-        let run_a = create_workflow_run(&pool, community_a, workflow_id, None, None)
-            .await
-            .expect("run A");
-        let run_b = create_workflow_run(&pool, community_b, workflow_id, None, None)
-            .await
-            .expect("run B");
+        let run_a = create_workflow_run(
+            &pool,
+            community_a,
+            workflow_id,
+            None,
+            None,
+            &RunCause::Schedule,
+        )
+        .await
+        .expect("run A");
+        let run_b = create_workflow_run(
+            &pool,
+            community_b,
+            workflow_id,
+            None,
+            None,
+            &RunCause::Schedule,
+        )
+        .await
+        .expect("run B");
 
         let token = "shared-approval-token";
         let expires = Utc::now() + chrono::Duration::hours(1);
         create_approval(
             &pool,
+            community_a,
             CreateApprovalParams {
-                community_id: community_a,
                 token,
                 workflow_id,
                 run_id: run_a,
@@ -2748,8 +3110,8 @@ mod postgres_tests {
         .expect("create approval A");
         create_approval(
             &pool,
+            community_b,
             CreateApprovalParams {
-                community_id: community_b,
                 token,
                 workflow_id,
                 run_id: run_b,
@@ -2894,5 +3256,49 @@ mod postgres_tests {
             enabled_b.iter().any(|w| w.id == wf_departing_b),
             "same owner's workflow in a different channel must be untouched"
         );
+    }
+
+    /// A call with the wrong scope kind fails with `InvalidData` before any
+    /// statement runs, so a pool that is never answered is enough.
+    #[tokio::test]
+    async fn workflow_calls_reject_the_wrong_scope_before_any_statement() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+
+        // A channel read needs a channel scope.
+        let home = db
+            .list_enabled_channel_workflows(Scope::Home(community))
+            .await;
+        assert!(matches!(home, Err(DbError::InvalidData(_))), "{home:?}");
+
+        // The cron scan reads every community, so it needs the fleet scope.
+        let community_scope = db.list_all_enabled_workflows(Scope::Home(community)).await;
+        assert!(
+            matches!(community_scope, Err(DbError::InvalidData(_))),
+            "{community_scope:?}"
+        );
+
+        // A workflow create takes a channel or home scope, not a list.
+        let channels = db
+            .create_workflow(
+                Scope::Channels(community, vec![Uuid::new_v4()]),
+                &[1u8; 32],
+                "wrong-scope",
+                "{}",
+                &[0u8; 32],
+            )
+            .await;
+        assert!(
+            matches!(channels, Err(DbError::InvalidData(_))),
+            "{channels:?}"
+        );
+
+        // A lookup by workflow id takes a community scope, never the fleet.
+        let fleet = db.get_workflow(Scope::Fleet, Uuid::new_v4()).await;
+        assert!(matches!(fleet, Err(DbError::InvalidData(_))), "{fleet:?}");
     }
 }

@@ -1,18 +1,15 @@
 # Releasing Buzz
 
-Buzz has three independent release lanes. Desktop and relay use release PRs.
-Mobile uses immutable release-candidate tags cut directly from remote `main`:
+Buzz has two independent release lanes, both using release PRs. Mobile
+releases are documented in [block/buzz-mobile](https://github.com/block/buzz-mobile).
 
 | Lane | Entry point | Artifact |
 |------|-------------|----------|
 | Desktop | `just release-desktop <version>` | Packaged desktop app (signed/notarized macOS, unsigned Windows, and Linux) |
 | Relay | `just release-relay` | `ghcr.io/block/buzz` container image |
-| Mobile | `scripts/mobile-release.sh candidate X.Y.Z` | Exact `mobile-vX.Y.Z-rc.N` source identity |
 
-The lanes version independently. Desktop reads its manifests, relay reads its
-crate manifest, and mobile derives both source and marketing version from the
-exact candidate tag. The mobile handoff to the private `buzz-releases` pipeline
-remains manual because OSS CI cannot trigger private CI.
+The lanes version independently. Desktop reads its manifests and relay reads its
+crate manifest.
 
 ## Quick Start
 
@@ -30,22 +27,30 @@ release App is intentionally limited to creating protected release tags.
 # Relay release
 just release-relay
 just release-relay 0.4.0
-
-# Publish the next mobile candidate from the exact current remote main commit
-scripts/mobile-release.sh candidate 0.5.0
 ```
 
 Desktop uses an immutable generated candidate PR; relay continues using its
-metadata PR. Mobile does not. Each `mobile-vX.Y.Z-rc.N` tag is an immutable
-candidate and the artifact of record.
-There is no mobile release branch, stable mobile tag alias, finalization step,
-or mobile GitHub Release.
+metadata PR.
 
 ---
 
 ## How It Works
 
 ### Desktop
+
+Repository admins can manually validate an existing candidate with:
+
+```sh
+gh workflow run desktop-release-candidate.yml --repo block/buzz --ref main -f version=0.5.3
+```
+
+This checks out `version-bump/0.5.3` and runs the same immutable-candidate
+validator as the PR check. Dispatch from `main`; both the original caller and
+anyone rerunning the workflow must currently have repository admin permission.
+GitHub allows users with write access to dispatch workflows, but this workflow
+fails their manual runs before checkout. Permission lookup failures also stop
+the run. Manual validation does not create a candidate, publish a release, or
+replace the required checks on the candidate PR.
 
 1. Run `just release-desktop <version>` from a clean, up-to-date `main` checkout.
    The script creates one deterministic candidate commit and records both its
@@ -85,83 +90,20 @@ prior release's recorded squash commit; tag ancestry is deliberately irrelevant.
    optimized, symbol-bearing image under matching `debug-` tags (for example,
    `debug-0.3.0` and `debug-latest`) for native profiling. The ordinary tags
    remain stripped and are the default for deployments that do not need it.
+4. **Update self-host defaults after each stable relay release.** Once
+   `ghcr.io/block/buzz:<version>` is available, set the exact tag in
+   `deploy/compose/compose.yml`, `deploy/compose/.env.example`, and the
+   Compose README. Set `appVersion` in `deploy/charts/buzz/Chart.yaml` to
+   the same relay version, bump the chart version, and update the chart
+   README's quickstart pin. Merge these changes in one PR so the
+   [chart release workflow](deploy/charts/buzz/README.md#releasing) publishes
+   the updated chart.
 
-Every push to `main` continues to publish the rolling relay `:main` and
-`:sha-<7>` tags, plus matching `:debug-main` and `:debug-sha-<7>` variants.
-
-#### NIP-FI upload proof freshness (relay floor)
-
-Desktop, CLI, and mobile clients mint Blossom upload authorization proofs with
-a **60-second expiry** (`expiration = now + 60`). **Older** relays (≤ `v0.2.1`)
-re-run the full auth verifier — including the expiry check — after receiving the
-full upload body, so a 60-second proof that was valid when admitted can expire
-during a large or slow transfer, causing a spurious rejection.
-
-The repair (commit `75e9bef748d2149ce459b14da842e706a51a5f78`, landed in this
-PR) replaces the post-body full-verifier call with a hash-only check
-(`verify_upload_hash_only`): the relay verifies the freshness and all other
-proof fields before reading the body; the only check after transfer is that the
-body's SHA-256 matches what was declared in the signed proof.
-
-Clients cannot lengthen proofs beyond 60 seconds (NIP-FI §Strict limits the
-max proof window to 60 s). This is a relay-side concern:
-
-- **The relay release that includes this PR's changes** (the first relay
-  tag > `v0.2.1`, containing commit `75e9bef748d2149ce459b14da842e706a51a5f78`)
-  performs a hash-only post-body check, eliminating the expiry window during
-  transfer. **Update this line with the concrete relay tag once it is cut.**
-- **Older self-hosted relays** (≤ `v0.2.1`) re-verify the full proof expiry
-  after transfer and may reject large uploads over slow connections.
-  Upgrading the relay is the fix; no client workaround exists within Strict
-  constraints.
-
-**Prerequisite before distributing desktop, CLI, or mobile builds that mint
-60-second upload proofs:** verify that all supported relay environments have
-been upgraded to a relay release containing commit
-`75e9bef748d2149ce459b14da842e706a51a5f78`. An unknown or unverified deployment
-does not satisfy this prerequisite. Deployments running ≤ `v0.2.1` must be
-upgraded before receiving these clients.
-
-When releasing a new **relay** version that carries the post-body hash-only
-check, record the concrete tag here so release operators can verify the
-prerequisite. When releasing **desktop, CLI, or mobile** for environments where
-self-hosted relays may be running pre-floor versions, document the floor in
-release notes and require operators to upgrade before distributing these clients.
-
-### Mobile
-
-1. **Publish a candidate.** From a clean checkout whose `origin` is the
-   canonical `block/buzz` repository, run
-   `scripts/mobile-release.sh candidate X.Y.Z`. The script resolves and fetches
-   the exact current `origin/main` commit, derives the next number from exact
-   remote tags for that marketing version, and publishes an annotated
-   `mobile-vX.Y.Z-rc.N` tag there through the dedicated `buzz-release-bot`
-   GitHub App. It never uses the operator's checked-out commit and never moves
-   an existing candidate.
-2. **Build the exact tag.** Enter the candidate tag as `mobile_ref` in the
-   private Buzz mobile Buildkite pipeline. OSS CI deliberately cannot trigger
-   that private pipeline. The tag supplies both source commit and release
-   version. Flutter receives clean marketing version `X.Y.Z`; Buildkite's
-   monotonically increasing build number supplies the platform build number.
-3. **Promote tested artifacts.** Promote the already-built signed artifact for
-   each platform through its store workflow. Record the exact tag with the
-   build or rollout record. No source ref is changed and no final build is cut.
-
-The iOS and Android artifacts for one marketing version may come from different
-RC tags. For example, iOS can ship `mobile-v0.5.0-rc.2` while Android ships
-`mobile-v0.5.0-rc.3`. Each platform's exact candidate tag is its source record.
-There is intentionally no single selected or final candidate for the marketing
-version.
-
-The simplification trades away a separate stabilization line. Unrelated commits
-that reach `main` become part of every later candidate, and there is no retained
-hotfix branch or branch-ancestry history. Add a dedicated hotfix flow later if a
-release actually needs isolation from `main`.
-
-`mobile/pubspec.yaml` keeps `0.0.0+1` only as a valid, visibly non-release
-fallback for local development and validation builds. Release jobs always
-inject both version fields. `mobile/CHANGELOG.md` is retained as historical
-release data. It is not a release ledger for this flow.
+Every push to `main` that changes the image build context continues to
+publish the rolling relay `:main` and `:sha-<7>` tags, plus matching
+`:debug-main` and `:debug-sha-<7>` variants. Pushes that only touch paths
+`.dockerignore` excludes (such as `desktop/` and `docs/`) publish
+nothing.
 
 ---
 
@@ -171,12 +113,10 @@ release data. It is not a release ledger for this flow.
 |------|---------------------------|
 | Desktop | `desktop/package.json` and synchronized desktop manifests |
 | Relay | `crates/buzz-relay/Cargo.toml` |
-| Mobile | Exact `mobile-vX.Y.Z-rc.N` remote tag |
 
 `just bump-desktop-version <version>` updates the desktop manifests and
 regenerates their lockfiles. `just bump-relay-version <version>` updates the
-relay crate and regenerates `Cargo.lock`. Mobile has no bump recipe or
-release-metadata PR.
+relay crate and regenerates `Cargo.lock`.
 
 ---
 
@@ -217,22 +157,6 @@ repairs the versioned draft if publication did not complete. It does not
 promote that version to the auto-updater; promotion is a separate manual
 action. Do not recreate, move, or push the immutable tag again.
 
-Mobile intentionally has no branch or arbitrary-ref fallback. The private
-Buildkite pipeline accepts only an exact candidate tag.
-
----
-
-## Internal Releases
-
-For mobile, trigger the private
-[Release Mobile pipeline](https://buildkite.com/runway/buzz-mobile-releases) with
-an exact RC tag for the platform build being cut. For desktop, start
-[Release Desktop](https://buildkite.com/runway/sprout-releases) and enter the
-exact public source tag as `desktop_ref=desktop-v<version>`; a generic
-`v<version>` tag is intentionally rejected. See the
-[buzz-releases README](https://github.com/squareup/buzz-releases#cutting-a-release)
-for the rest of the private pipeline contract.
-
 ---
 
 ## What Gets Published
@@ -258,10 +182,6 @@ manifest is identical; downgrades are rejected.
 Withholding promotion leaves existing clients on the previous version. If a
 promoted release is bad, ship and promote a higher patch version; changing the
 manifest to an older version does not downgrade clients that already updated.
-
-Mobile publishes only annotated `mobile-vX.Y.Z-rc.N` git tags. Store artifacts
-and rollout records retain the exact tag they used. Mobile does not publish a
-GitHub Release or a stable `mobile-vX.Y.Z` alias.
 
 ---
 
@@ -296,10 +216,11 @@ host's Wayland/GStreamer/graphics stack and requires GLib >= 2.72
 - The Default `main` ruleset configured for squash-only merging, strict required
   checks, stale-review dismissal, and the **Desktop Release Candidate** check
 - Release tag ruleset [`14378754`](https://github.com/block/buzz/rules/14378754)
-  active for `desktop-v*` and `mobile-v*`, with creation, update, deletion, and
+  active for all tags (`~ALL`), with creation, update, deletion, and
   non-fast-forward protections and `buzz-release-bot` as its sole always-bypass
-  actor
-- The `buzz-release-bot` App credentials configured for GitHub Actions
+  actor.
+- The `buzz-release-bot` App credentials configured for GitHub Actions (desktop,
+  relay, and chart lanes only)
 - The following **GitHub Actions variables and secrets** configured for the
   desktop release lane:
 
@@ -312,15 +233,6 @@ host's Wayland/GStreamer/graphics stack and requires GLib >= 2.72
   | `BUZZ_UPDATER_PUBLIC_KEY` or `SPROUT_UPDATER_PUBLIC_KEY` | Secret | Tauri updater public key |
   | `TAURI_SIGNING_PRIVATE_KEY` | Secret | Tauri updater private key |
   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Secret | Password for the private key |
-
-Mobile candidate publication requires workflow-dispatch access and the existing
-release App because strict tag protection denies direct human creation. The App
-must be installed on `block/buzz`, have Contents write and Metadata read, and
-retain an `always` bypass on the immutable `mobile-v*` tag rules. It does not
-require GitHub Releases permissions, repository Administration permission, or a
-mobile release-branch ruleset. The publisher validates the App token's effective
-`current_user_can_bypass` value rather than reading the ruleset's hidden bypass
-actor list.
 
 ---
 
@@ -339,35 +251,6 @@ Switch to `main` and pull latest before running the release recipe.
 
 ### Local `just release-desktop` fails with "working tree is dirty"
 Commit or stash your changes before running the release recipe.
-
-### New commits land after publishing a mobile candidate
-
-Run `scripts/mobile-release.sh candidate <version>` again after the intended
-fix reaches remote `main`. It publishes a new immutable RC tag at the new exact
-remote commit. Continue referring to each tested or shipped platform artifact by
-its own exact tag.
-
-### `scripts/mobile-release.sh candidate` fails because `main` moved during publication
-
-The App-backed workflow may already have published the requested immutable RC
-at the prior `main` tip before the operator command detects the race. Do not
-move or delete that tag, and do not treat it as the candidate for current
-`main`. Inspect the run URL from the command output, then rerun
-`scripts/mobile-release.sh candidate <version>` to publish the next RC from the
-new current `main` tip.
-
-### A mobile candidate command selects the wrong RC number
-
-Do not retry by moving or deleting a tag. Inspect the exact remote `mobile-v*`
-tags and resolve the unexpected state. Candidate numbers are monotonically
-increasing remote identities.
-
-### A mobile candidate publication is rejected by repository rules
-
-Confirm `buzz-release-bot` remains the sole always-bypass actor for the active
-`mobile-v*` ruleset and that its Actions credentials are available. Do not grant
-direct human creation or weaken update or deletion protection. Existing
-candidate tags must remain immutable.
 
 ### Auto-updater reports "no update available"
 Verify that the `buzz-desktop-latest` release exists and contains a

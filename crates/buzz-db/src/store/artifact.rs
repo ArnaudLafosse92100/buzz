@@ -3,9 +3,9 @@
 //! Channel write permission is checked by the relay's ordinary ingest gates
 //! before this transaction; here the relay only serializes each identity and
 //! compares the expected head.
-use crate::{Db, DbError, Result};
+use crate::{Db, DbError, Result, Scope};
 use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::StoredEvent;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::Row;
 use uuid::Uuid;
@@ -24,6 +24,10 @@ pub enum ArtifactOutcome {
     /// Protocol violation with a public-safe reason.
     Rejected(&'static str),
 }
+
+/// Conflict for a non-create revision whose artifact is missing or lives
+/// outside every channel the sender was authorized for.
+pub const HEAD_UNAVAILABLE: &str = "artifact head unavailable";
 
 fn invalid(message: &str) -> DbError {
     DbError::InvalidData(message.into())
@@ -51,7 +55,12 @@ fn removal_marker(keys: &Keys, artifact: Uuid, source: Uuid, prev: &[u8]) -> Res
 
 impl Db {
     /// Check the durable acceptance ledger, which survives redaction and retention.
-    pub async fn artifact_accepted(&self, community: CommunityId, id: &[u8]) -> Result<bool> {
+    ///
+    /// Scope: any community scope (lookup by artifact or event id). The caller
+    /// passes the most specific scope it knows; this is a remaining cross-scope
+    /// query.
+    pub async fn artifact_accepted(&self, scope: Scope, id: &[u8]) -> Result<bool> {
+        let community = scope.community_key()?;
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -67,11 +76,12 @@ impl Db {
     }
 
     /// Current home channel, read before authorizing a move's source.
-    pub async fn artifact_home(
-        &self,
-        community: CommunityId,
-        artifact: Uuid,
-    ) -> Result<Option<Uuid>> {
+    ///
+    /// Scope: any community scope (lookup by artifact or event id). The caller
+    /// passes the most specific scope it knows; this is a remaining cross-scope
+    /// query.
+    pub async fn artifact_home(&self, scope: Scope, artifact: Uuid) -> Result<Option<Uuid>> {
+        let community = scope.community_key()?;
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -90,29 +100,39 @@ impl Db {
     /// the head, and on a move store the source removal. `authorized_source` is
     /// the move source the caller authorized; a head that has since moved elsewhere
     /// conflicts. Relay keys only sign removals.
+    ///
+    /// Scope: [`Scope::Channel`] of the artifact's home, `env.home`; any other
+    /// channel is rejected. A move also writes the source channel, so this is
+    /// a remaining cross-scope write.
     pub async fn accept_artifact(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event: &Event,
         env: &ArtifactEnvelope,
         authorized_source: Option<Uuid>,
         relay_keys: &Keys,
     ) -> Result<ArtifactOutcome> {
-        let mut tx = self.begin_event_write_transaction().await?;
+        let (community, home) = scope.channel_key()?;
+        if home != env.home {
+            return Err(invalid("artifact scope is not the artifact home channel"));
+        }
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Channel(community, home))
+            .await?;
         sqlx::query("SET LOCAL statement_timeout='5s'")
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?;
         // A coordinate lock handles the missing-row create race as well as edits.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(format!("artifact:{}:{}", community.as_uuid(), env.id))
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?;
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM artifact_revisions WHERE community_id=$1 AND event_id=$2)",
         )
         .bind(community.as_uuid())
         .bind(event.id.as_bytes().as_slice())
-        .fetch_one(&mut *tx)
+        .fetch_one(tx.conn())
         .await?;
         if duplicate {
             return Ok(ArtifactOutcome::Duplicate);
@@ -122,7 +142,7 @@ impl Db {
         )
         .bind(community.as_uuid())
         .bind(env.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(tx.conn())
         .await?;
         let source = head.as_ref().map(|h| h.get::<Uuid, _>("channel_id"));
         let old_root = head
@@ -133,7 +153,19 @@ impl Db {
                 return Ok(ArtifactOutcome::Conflict("artifact identity is taken"))
             }
             (None, ArtifactOp::Create) => {}
-            (None, _) => return Ok(ArtifactOutcome::Conflict("artifact head unavailable")),
+            (None, _) => return Ok(ArtifactOutcome::Conflict(HEAD_UNAVAILABLE)),
+            // The caller authorized writes only in `h`, or for a move in the
+            // source it read before this transaction. A head anywhere else
+            // answers like a missing one, before any check that describes it.
+            (Some(_), op)
+                if source
+                    != match op {
+                        ArtifactOp::Move => authorized_source,
+                        _ => Some(env.home),
+                    } =>
+            {
+                return Ok(ArtifactOutcome::Conflict(HEAD_UNAVAILABLE))
+            }
             (Some(head), op) => {
                 let current: Vec<u8> = head.get("event_id");
                 if env.prev.as_deref() != Some(current.as_slice()) {
@@ -152,9 +184,6 @@ impl Db {
                         "only move changes home and move must change home",
                     ));
                 }
-                if op == ArtifactOp::Move && authorized_source != source {
-                    return Ok(ArtifactOutcome::Conflict("artifact home changed"));
-                }
                 if op == ArtifactOp::Delete && env.root != old_root {
                     return Ok(ArtifactOutcome::Rejected("delete preserves root"));
                 }
@@ -163,7 +192,7 @@ impl Db {
         if head.is_none() || env.root != old_root || source != Some(env.home) {
             if let Some(root) = &env.root {
                 let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2 AND channel_id=$3 AND deleted_at IS NULL AND kind IN (9,40002,45001,45003))")
-                    .bind(community.as_uuid()).bind(root).bind(env.home).fetch_one(&mut *tx).await?;
+                    .bind(community.as_uuid()).bind(root).bind(env.home).fetch_one(tx.conn()).await?;
                 if !exists {
                     return Ok(ArtifactOutcome::Rejected(
                         "root must be an existing conversation anchor in home",
@@ -172,29 +201,24 @@ impl Db {
             }
         }
         sqlx::query(
-            "INSERT INTO artifact_revisions (community_id,event_id,artifact_id) VALUES ($1,$2,$3)",
+            "INSERT INTO artifact_revisions (community_id,event_id,artifact_id,source_channel_id,modified_at) VALUES ($1,$2,$3,$4,clock_timestamp())",
         )
         .bind(community.as_uuid())
         .bind(event.id.as_bytes().as_slice())
         .bind(env.id)
-        .execute(&mut *tx)
+        .bind(if env.op == ArtifactOp::Move { source } else { None })
+        .execute(tx.conn())
         .await?;
-        sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted")
-            .bind(community.as_uuid()).bind(env.id).bind(event.id.as_bytes().as_slice()).bind(env.home).bind(&env.artifact_type).bind(&env.root).bind(env.op == ArtifactOp::Delete).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted,modified_at) VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted,modified_at=clock_timestamp()")
+            .bind(community.as_uuid()).bind(env.id).bind(event.id.as_bytes().as_slice()).bind(env.home).bind(&env.artifact_type).bind(&env.root).bind(env.op == ArtifactOp::Delete).execute(tx.conn()).await?;
         let (stored, _) =
-            crate::event::insert_event_in_transaction(&mut tx, community, event, Some(env.home))
-                .await?;
-        crate::insert_mentions_in_transaction(&mut tx, community, event, Some(env.home)).await?;
+            crate::event::insert_event_in_transaction(&mut tx, event, Some(env.home)).await?;
+        crate::insert_mentions_in_transaction(&mut tx, event, Some(env.home)).await?;
         let mut accepted = vec![stored];
         if let (ArtifactOp::Move, Some(source), Some(prev)) = (env.op, source, &env.prev) {
             let removal = removal_marker(relay_keys, env.id, source, prev)?;
-            let (stored, _) = crate::event::insert_event_in_transaction(
-                &mut tx,
-                community,
-                &removal,
-                Some(source),
-            )
-            .await?;
+            let (stored, _) =
+                crate::event::insert_event_in_transaction(&mut tx, &removal, Some(source)).await?;
             accepted.push(stored);
         }
         tx.commit().await?;

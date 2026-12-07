@@ -18,7 +18,9 @@ use crate::{
 // the directory cursor, the not-modified hash, and member-count collection)
 // lives in the `fetch` submodule to keep this file under the per-file line cap.
 mod fetch;
-use fetch::{compute_channels_hash, fetch_channels, DirectoryScope};
+use fetch::{
+    compute_channels_hash, fetch_channels, fetch_open_directory_from_writer, DirectoryScope,
+};
 
 const STARTER_CHANNEL_NAMESPACE: uuid::Uuid = uuid::uuid!("3ce33bea-8f09-5f1b-9c85-8a7d2659e6b0");
 
@@ -230,6 +232,17 @@ fn is_duplicate_channel_rejection(error: &str) -> bool {
     error.contains("relay rejected event:") && error.contains("duplicate: channel already exists")
 }
 
+/// A starter create the relay will refuse on every retry, with HTTP 400:
+/// - another listed channel, archived ones included, holds its name:
+///   `invalid: an open channel named "general" already exists`;
+/// - an archived channel holds its deterministic id, which the relay checks
+///   before duplicates: `invalid: channel is archived`.
+fn is_permanent_starter_rejection(error: &str) -> bool {
+    error.starts_with("relay returned 400")
+        && ((error.contains("invalid: an open channel named") && error.contains("already exists"))
+            || error.contains("invalid: channel is archived"))
+}
+
 fn has_starter_channel_identity(channel: &ChannelInfo, spec: &StarterChannelSpec) -> bool {
     normalize_channel_name(&channel.name) == normalize_channel_name(spec.name)
         && channel.channel_type == "stream"
@@ -240,21 +253,31 @@ fn is_matching_starter_channel(channel: &ChannelInfo, spec: &StarterChannelSpec)
     has_starter_channel_identity(channel, spec) && channel.archived_at.is_none()
 }
 
-fn has_active_non_starter_channel(channels: &[ChannelInfo]) -> bool {
+/// Whether an active channel exists that is not a starter, either by name or by
+/// a starter's deterministic id (a starter its owners renamed is still one).
+fn has_active_non_starter_channel(channels: &[ChannelInfo], starter_ids: &[String]) -> bool {
     channels.iter().any(|channel| {
         channel.archived_at.is_none()
+            && !starter_ids.contains(&channel.id)
             && !STARTER_CHANNELS
                 .iter()
                 .any(|spec| has_starter_channel_identity(channel, spec))
     })
 }
 
-fn has_all_starter_channels(channels: &[ChannelInfo]) -> bool {
-    STARTER_CHANNELS.iter().all(|spec| {
-        channels
-            .iter()
-            .any(|channel| is_matching_starter_channel(channel, spec))
-    })
+/// Every starter that was not skipped has a usable channel.
+fn has_all_starter_channels(
+    channels: &[ChannelInfo],
+    skipped: &std::collections::HashSet<&str>,
+) -> bool {
+    STARTER_CHANNELS
+        .iter()
+        .filter(|spec| !skipped.contains(spec.slug))
+        .all(|spec| {
+            channels
+                .iter()
+                .any(|channel| is_matching_starter_channel(channel, spec))
+        })
 }
 
 async fn ensure_starter_channel_memberships(
@@ -421,17 +444,30 @@ async fn ensure_starter_channels_inner(
 ) -> Result<Vec<ChannelInfo>, String> {
     let mut existing_channels = fetch_channels(state, DirectoryScope::IncludeOpenDirectory).await?;
 
+    let relay_scope = relay_api_base_url_with_override(state);
+
     // A configured community owns its channel taxonomy. Do not recreate starter
     // channels that its members deliberately archived after creating other routes.
-    if has_active_non_starter_channel(&existing_channels) {
+    let starter_channel_ids: Vec<String> = STARTER_CHANNELS
+        .iter()
+        .map(|spec| starter_channel_uuid(&relay_scope, spec.slug).to_string())
+        .collect();
+    if has_active_non_starter_channel(&existing_channels, &starter_channel_ids) {
         return Ok(existing_channels);
     }
 
-    let relay_scope = relay_api_base_url_with_override(state);
     let creator_keys = state.signing_keys()?;
     let creator_pubkey = creator_keys.public_key().to_hex();
     let mut starter_ids = Vec::with_capacity(STARTER_CHANNELS.len());
     let mut created_ids = std::collections::HashSet::new();
+    // Starters whose deterministic id the relay already holds.
+    let mut duplicate_starters = Vec::new();
+    // Starters that can never be created here: their name or id belongs to a
+    // channel that cannot serve as the starter, such as an archived one. They
+    // are left out instead of blocking the remaining starters.
+    let mut skipped = std::collections::HashSet::new();
+    // Starters the relay refused for good, waiting on a second look.
+    let mut refused = Vec::new();
 
     for spec in STARTER_CHANNELS {
         if existing_channels
@@ -443,7 +479,6 @@ async fn ensure_starter_channels_inner(
 
         let channel_uuid = starter_channel_uuid(&relay_scope, spec.slug);
         let channel_uuid_string = channel_uuid.to_string();
-        starter_ids.push(channel_uuid_string.clone());
         let builder = events::build_create_channel(
             channel_uuid,
             spec.name,
@@ -461,8 +496,39 @@ async fn ensure_starter_channels_inner(
             }
             Err(error) if is_duplicate_channel_rejection(&error) => {
                 state.mark_pending_owned_channel(&creator_pubkey, &channel_uuid_string);
+                duplicate_starters.push((spec, channel_uuid_string.clone()));
+            }
+            // A retry would be refused the same way. The name may still
+            // belong to a live starter the first read missed, such as one
+            // created since, so it is looked up again below.
+            Err(error) if is_permanent_starter_rejection(&error) => {
+                refused.push(spec);
+                continue;
             }
             Err(error) => return Err(error),
+        }
+        starter_ids.push(channel_uuid_string);
+    }
+
+    if !refused.is_empty() {
+        // Read from the writer: the relay refused the create against the
+        // writer's state, and a lagging replica could miss the same starter
+        // again.
+        let mut directory = fetch_open_directory_from_writer(state).await?;
+        for spec in refused {
+            match directory
+                .iter()
+                .position(|channel| is_matching_starter_channel(channel, spec))
+            {
+                Some(index) => {
+                    let channel = directory.swap_remove(index);
+                    existing_channels.retain(|existing| existing.id != channel.id);
+                    existing_channels.push(channel);
+                }
+                None => {
+                    skipped.insert(spec.slug);
+                }
+            }
         }
     }
 
@@ -479,17 +545,37 @@ async fn ensure_starter_channels_inner(
                 existing_channels.push(channel);
             }
         }
-        if has_all_starter_channels(&existing_channels) {
+        // A live channel at the starter id that cannot serve as the starter
+        // (renamed or retyped) stays that way, so stop waiting on it.
+        for (spec, id) in &duplicate_starters {
+            if existing_channels
+                .iter()
+                .any(|channel| channel.id == *id && !is_matching_starter_channel(channel, spec))
+            {
+                state.clear_pending_owned_channel(&creator_pubkey, id);
+                skipped.insert(spec.slug);
+            }
+        }
+        if has_all_starter_channels(&existing_channels, &skipped) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 
-    if !has_all_starter_channels(&existing_channels) {
+    if !has_all_starter_channels(&existing_channels, &skipped) {
         existing_channels = fetch_channels(state, DirectoryScope::IncludeOpenDirectory).await?;
+        // A starter id the relay holds but still does not serve, even from
+        // the writer, most likely belongs to a channel this user cannot see,
+        // such as a deleted one.
+        for (spec, id) in &duplicate_starters {
+            if !existing_channels.iter().any(|channel| channel.id == *id) {
+                state.clear_pending_owned_channel(&creator_pubkey, id);
+                skipped.insert(spec.slug);
+            }
+        }
     }
 
-    if !has_all_starter_channels(&existing_channels) {
+    if !has_all_starter_channels(&existing_channels, &skipped) {
         return Err("starter channels created but metadata not yet available".to_string());
     }
 

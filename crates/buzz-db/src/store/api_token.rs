@@ -1,5 +1,6 @@
 //! API token CRUD operations.
 
+use crate::Scope;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -38,6 +39,12 @@ pub async fn create_api_token(
         })
         .transpose()?;
 
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        CommunityId::from_uuid(community_id),
+        crate::observability::WriterOperation::Authentication,
+    )
+    .await?;
     sqlx::query(
         r#"
         INSERT INTO api_tokens
@@ -53,9 +60,9 @@ pub async fn create_api_token(
     .bind(&scopes_json)
     .bind(&channel_ids_json)
     .bind(expires_at)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
-
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -94,6 +101,12 @@ pub async fn create_api_token_if_under_limit(
     // Conditional INSERT: only inserts if active (non-revoked, non-expired) token count < 10
     // **for this (community, owner) pair**. The subquery and insert execute atomically --
     // no separate count + insert race.
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        CommunityId::from_uuid(community_id),
+        crate::observability::WriterOperation::Authentication,
+    )
+    .await?;
     let result = sqlx::query(
         r#"
         INSERT INTO api_tokens
@@ -118,8 +131,9 @@ pub async fn create_api_token_if_under_limit(
     .bind(&channel_ids_json)
     .bind(expires_at)
     .bind(owner_pubkey)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
+    tx.commit().await?;
 
     if result.rows_affected() == 0 {
         // Limit exceeded -- the WHERE clause prevented the INSERT.
@@ -279,6 +293,12 @@ pub async fn revoke_token(
     owner_pubkey: &[u8],
     revoked_by: &[u8],
 ) -> Result<bool> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        CommunityId::from_uuid(community_id),
+        crate::observability::WriterOperation::Authentication,
+    )
+    .await?;
     let result = sqlx::query(
         r#"
         UPDATE api_tokens
@@ -293,9 +313,9 @@ pub async fn revoke_token(
     .bind(community_id)
     .bind(id)
     .bind(owner_pubkey)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
-
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -309,6 +329,12 @@ pub async fn revoke_all_tokens(
     owner_pubkey: &[u8],
     revoked_by: &[u8],
 ) -> Result<u64> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        CommunityId::from_uuid(community_id),
+        crate::observability::WriterOperation::Authentication,
+    )
+    .await?;
     let result = sqlx::query(
         r#"
         UPDATE api_tokens
@@ -321,9 +347,9 @@ pub async fn revoke_all_tokens(
     .bind(revoked_by)
     .bind(community_id)
     .bind(owner_pubkey)
-    .execute(pool)
+    .execute(tx.conn())
     .await?;
-
+    tx.commit().await?;
     Ok(result.rows_affected())
 }
 
@@ -406,11 +432,13 @@ fn parse_api_token_row(row: sqlx::postgres::PgRow) -> Result<ApiTokenRecord> {
 
 impl Db {
     /// Create a new API token record.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_api_token", system = "postgresql")]
     pub async fn create_api_token(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
         owner_pubkey: &[u8],
         name: &str,
@@ -418,6 +446,7 @@ impl Db {
         channel_ids: Option<&[Uuid]>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<Uuid> {
+        let community_id = scope.home_key()?;
         create_api_token(
             &self.pool,
             *community_id.as_uuid(),
@@ -432,11 +461,13 @@ impl Db {
     }
 
     /// Atomic conditional INSERT with 10-token limit (per (community, owner)).
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_api_token_if_under_limit", system = "postgresql")]
     pub async fn create_api_token_if_under_limit(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
         owner_pubkey: &[u8],
         name: &str,
@@ -444,6 +475,7 @@ impl Db {
         channel_ids: Option<&[Uuid]>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<Option<Uuid>> {
+        let community_id = scope.home_key()?;
         create_api_token_if_under_limit(
             &self.pool,
             *community_id.as_uuid(),
@@ -463,12 +495,15 @@ impl Db {
     /// See [`get_api_token_by_hash_including_revoked`] for the
     /// row-44 conformance rationale — the `(community_id, token_hash)` key
     /// is enforced both by the storage UNIQUE index and by this WHERE clause.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_api_token_by_hash", system = "postgresql")]
     pub async fn get_api_token_by_hash(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         hash: &[u8],
     ) -> Result<Option<ApiTokenRecord>> {
+        let community_id = scope.home_key()?;
         let row = sqlx::query(
             r#"
             SELECT id, token_hash, owner_pubkey, name, scopes, channel_ids,
@@ -489,43 +524,58 @@ impl Db {
     }
 
     /// Look up an API token by hash, including revoked, scoped to community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(
         name = "get_api_token_by_hash_including_revoked",
         system = "postgresql"
     )]
     pub async fn get_api_token_by_hash_including_revoked(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         hash: &[u8],
     ) -> Result<Option<ApiTokenRecord>> {
+        let community_id = scope.home_key()?;
         get_api_token_by_hash_including_revoked(&self.pool, *community_id.as_uuid(), hash).await
     }
 
     /// Record a token usage (update `last_used_at`), scoped to community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "touch_api_token", system = "postgresql")]
-    pub async fn touch_api_token(&self, community_id: CommunityId, hash: &[u8]) -> Result<()> {
+    pub async fn touch_api_token(&self, scope: Scope, hash: &[u8]) -> Result<()> {
+        let community_id = scope.home_key()?;
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community_id,
+            crate::observability::WriterOperation::Authentication,
+        )
+        .await?;
         sqlx::query(
             "UPDATE api_tokens SET last_used_at = NOW() WHERE community_id = $1 AND token_hash = $2",
         )
         .bind(community_id.as_uuid())
         .bind(hash)
-        .execute(&self.pool)
+        .execute(tx.conn())
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Alias for [`Self::touch_api_token`].
-    pub async fn update_token_last_used(
-        &self,
-        community_id: CommunityId,
-        hash: &[u8],
-    ) -> Result<()> {
-        self.touch_api_token(community_id, hash).await
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn update_token_last_used(&self, scope: Scope, hash: &[u8]) -> Result<()> {
+        let community_id = scope.home_key()?;
+        self.touch_api_token(Scope::Home(community_id), hash).await
     }
 
     /// List all active (non-revoked) tokens in a community, newest first.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_active_tokens", system = "postgresql")]
-    pub async fn list_active_tokens(&self, community_id: CommunityId) -> Result<Vec<TokenSummary>> {
+    pub async fn list_active_tokens(&self, scope: Scope) -> Result<Vec<TokenSummary>> {
+        let community_id = scope.home_key()?;
         let rows = sqlx::query(
             r#"
             SELECT id, name, owner_pubkey, scopes, created_at, expires_at
@@ -559,24 +609,30 @@ impl Db {
     }
 
     /// List all tokens for a (community, owner) pair (including revoked).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_tokens_by_owner", system = "postgresql")]
     pub async fn list_tokens_by_owner(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Vec<ApiTokenRecord>> {
+        let community_id = scope.home_key()?;
         list_tokens_by_owner(&self.pool, *community_id.as_uuid(), pubkey).await
     }
 
     /// Revoke a single token by ID, scoped to (community, owner).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "revoke_token", system = "postgresql")]
     pub async fn revoke_token(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         owner_pubkey: &[u8],
         revoked_by: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         revoke_token(
             &self.pool,
             *community_id.as_uuid(),
@@ -588,13 +644,16 @@ impl Db {
     }
 
     /// Revoke all active tokens for a (community, owner) pair.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "revoke_all_tokens", system = "postgresql")]
     pub async fn revoke_all_tokens(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         revoked_by: &[u8],
     ) -> Result<u64> {
+        let community_id = scope.home_key()?;
         revoke_all_tokens(
             &self.pool,
             *community_id.as_uuid(),
@@ -724,7 +783,7 @@ mod postgres_tests {
 
         // Lookup scoped to A returns A's row, never B's.
         let from_a: ApiTokenRecord = db
-            .get_api_token_by_hash_including_revoked(cid_a, &shared_hash)
+            .get_api_token_by_hash_including_revoked(Scope::Home(cid_a), &shared_hash)
             .await
             .expect("lookup A")
             .expect("row in A");
@@ -736,7 +795,7 @@ mod postgres_tests {
 
         // Lookup scoped to B returns B's row, never A's.
         let from_b: ApiTokenRecord = db
-            .get_api_token_by_hash_including_revoked(cid_b, &shared_hash)
+            .get_api_token_by_hash_including_revoked(Scope::Home(cid_b), &shared_hash)
             .await
             .expect("lookup B")
             .expect("row in B");
@@ -750,7 +809,7 @@ mod postgres_tests {
         let community_c = make_community(&db.pool).await;
         let cid_c = buzz_core::CommunityId::from_uuid(community_c);
         let from_c = db
-            .get_api_token_by_hash_including_revoked(cid_c, &shared_hash)
+            .get_api_token_by_hash_including_revoked(Scope::Home(cid_c), &shared_hash)
             .await
             .expect("lookup C");
         assert!(
@@ -785,14 +844,14 @@ mod postgres_tests {
         let cid_b = buzz_core::CommunityId::from_uuid(community_b);
 
         let from_a = db
-            .get_api_token_by_hash(cid_a, &shared_hash)
+            .get_api_token_by_hash(Scope::Home(cid_a), &shared_hash)
             .await
             .expect("active lookup A")
             .expect("row in A");
         assert_eq!(from_a.id, id_a);
 
         let from_b = db
-            .get_api_token_by_hash(cid_b, &shared_hash)
+            .get_api_token_by_hash(Scope::Home(cid_b), &shared_hash)
             .await
             .expect("active lookup B")
             .expect("row in B");

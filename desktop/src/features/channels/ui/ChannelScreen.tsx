@@ -538,10 +538,10 @@ export function ChannelScreen({
       ? handleSendVideoReviewComment
       : undefined;
   const handleOpenAddBot = React.useCallback(
-    (options?: { beforeSend?: () => void }) => {
-      options?.beforeSend?.();
-      setIsAddBotOpen(true);
-    },
+    // The fork has no Welcome chat-first create flow, so the add-agent
+    // action always opens the regular picker (upstream's non-Welcome path).
+    (_options?: { beforeSend?: (channelId: string) => () => void }) =>
+      setIsAddBotOpen(true),
     [],
   );
   const handleOpenMembersSidebar = () => setIsMembersSidebarOpen(true);

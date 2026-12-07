@@ -261,6 +261,7 @@ async fn create_persona_with_agent(
         system_prompt: None,
         avatar_url: persona.avatar_url.clone(),
         model: None,
+        effort_level: None,
         provider: None,
         env_vars: BTreeMap::new(),
         spawn_after_create: input.start_after_create,

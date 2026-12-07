@@ -20,16 +20,20 @@ pub(super) fn automatic_reply_target(
     let triggering_event_id = last_event.event.id.to_hex();
     let thread_tags = crate::queue::parse_thread_tags(&last_event.event);
     let is_dm = channel_info.is_some_and(|info| info.channel_type == "dm");
-    let human_anchor = (!is_dm)
-        .then(|| {
-            crate::queue::resolve_reply_anchor(
-                &sender,
-                &thread_tags,
-                &triggering_event_id,
-                profile_lookup,
-            )
-        })
-        .flatten();
+    // Only a human-facing turn has a required flat anchor; agent-only turns
+    // nest under the triggering event (resolve_reply_anchor also anchors those
+    // inside a thread, so it cannot tell them apart on its own).
+    let human_anchor = (!is_dm
+        && crate::queue::turn_is_human_facing(&sender, &thread_tags, profile_lookup))
+    .then(|| {
+        crate::queue::resolve_reply_anchor(
+            &sender,
+            &thread_tags,
+            &triggering_event_id,
+            profile_lookup,
+        )
+    })
+    .flatten();
     let sender_is_agent = profile_lookup
         .and_then(|profiles| profiles.get(&sender))
         .is_some_and(|profile| profile.is_agent);

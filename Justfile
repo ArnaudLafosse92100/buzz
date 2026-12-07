@@ -12,6 +12,11 @@ web_dir := "web"
 # `just mesh=1 staging` / `just mesh=1 production`.
 mesh := ""
 
+# Opt-in OpenSearch message index. Off by default so Postgres-only work skips
+# the extra JVM container. Turn on with `just search=1 relay` / `just search=1 dev`
+# / `just search=1 setup`, or by uncommenting BUZZ_OPENSEARCH_URL in .env.
+search := ""
+
 # Reset only the current standalone desktop instance before launch.
 # Usage: `just fresh=1 desktop-standalone`.
 fresh := ""
@@ -47,7 +52,7 @@ bootstrap:
 
 # Start Docker services, run migrations, install desktop deps
 setup: bootstrap
-    ./scripts/dev-setup.sh
+    BUZZ_DEV_SEARCH="{{search}}" ./scripts/dev-setup.sh
 
 # Install git hooks via lefthook (dispatches from the shared .git/hooks dir so all
 # linked worktrees inherit the same hooks without a worktree-relative .hooks path)
@@ -72,15 +77,15 @@ reset:
 
 # Stop all dev services (keep data)
 down:
-    docker compose down
+    docker compose --profile '*' down
 
 # Show dev service status
 ps:
-    docker compose ps
+    docker compose --profile '*' ps
 
 # Tail all service logs
 logs *ARGS:
-    docker compose logs -f {{ARGS}}
+    docker compose --profile '*' logs -f {{ARGS}}
 
 # ─── Build & Check ───────────────────────────────────────────────────────────
 
@@ -93,7 +98,26 @@ build-release:
     cargo build --workspace --release
 
 # Run repo lint, formatting, and repository policy checks
-check: fmt-check clippy desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
+check: fmt-check clippy sqlx-boundary-check migration-lint scope-lint-check desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check security-review-check file-size-check
+
+# Fail when a crate outside buzz-db and the standalone push and webhook gateways depends
+# on SQLx, or turns on buzz-db's test-support feature, outside its
+# dev-dependencies, and test that check.
+sqlx-boundary-check:
+    python3 scripts/check-sqlx-boundary.py
+    python3 scripts/test-sqlx-boundary.py
+
+# Fail when a buzz-db statement on a tenant table does not filter on
+# community_id (see crates/buzz-scope-lint), and test that check.
+scope-lint-check:
+    cargo test -q -p buzz-scope-lint
+    cargo run -q -p buzz-scope-lint -- crates/buzz-db
+
+# Fail when a migration or a desired-state schema file breaks a rule in
+# docs/database.md: new triggers, functions or foreign keys, data writes,
+# a missing lock_timeout, community_id keys, or the schema layout.
+migration-lint:
+    cargo run -q -p buzz-migration-lint
 
 # Validate the trusted security-review workflow support and renderer contract.
 security-review-check:
@@ -108,7 +132,6 @@ file-size-check:
     node --test scripts/check-file-sizes-core.test.mjs
     node desktop/scripts/check-file-sizes.mjs
     node web/scripts/check-file-sizes.mjs
-    node mobile/scripts/check-file-sizes.mjs
 
 # Format all Rust code
 fmt:
@@ -158,11 +181,11 @@ desktop-tauri-fmt:
 desktop-tauri-fmt-check:
     cargo fmt --manifest-path {{desktop_tauri_manifest}} --all -- --check
 
-# Format all code (Rust + Tauri Rust + Dart)
-fmt-all: fmt desktop-tauri-fmt mobile-fmt
+# Format all code (Rust + Tauri Rust)
+fmt-all: fmt desktop-tauri-fmt
 
 # Fix all formatting and lint issues
-fix-all: fmt desktop-tauri-fmt desktop-fix web-fix mobile-fix
+fix-all: fmt desktop-tauri-fmt desktop-fix web-fix
 
 # Ensure sidecar placeholder binaries exist (Tauri validates externalBin at compile time)
 # Sidecar binary list must stay in sync with desktop-release-build below.
@@ -175,9 +198,38 @@ _ensure-sidecar-stubs:
     if [[ "$TARGET" != *windows* ]]; then
         SIDECARS+=(buzz-backend-kubernetes)
     fi
+    # Create missing stubs only: tauri-build reruns build.rs (and recompiles
+    # buzz-desktop) whenever an externalBin's mtime changes, so touching
+    # existing files would invalidate every cached desktop test build.
     for bin in "${SIDECARS[@]}"; do
-        touch "desktop/src-tauri/binaries/${bin}-${TARGET}"
+        stub="desktop/src-tauri/binaries/${bin}-${TARGET}"
+        [[ -e "$stub" ]] || : > "$stub"
     done
+
+# Ensure the opt-in OpenSearch dev container is running and healthy
+_ensure-opensearch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+    if [[ "$os" == "healthy" ]]; then
+        echo "OpenSearch already healthy"
+        exit 0
+    fi
+    echo "Starting OpenSearch..."
+    docker compose --profile search up -d opensearch
+    echo -n "Waiting for OpenSearch"
+    for i in $(seq 1 60); do
+        os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+        if [[ "$os" == "healthy" ]]; then
+            echo " ready"
+            exit 0
+        fi
+        echo -n "."
+        sleep 2
+    done
+    echo " timed out"
+    docker logs buzz-opensearch 2>&1 | tail -30 >&2 || true
+    exit 1
 
 # Ensure Docker dev services (Postgres, Redis, etc.) are running and healthy
 _ensure-services:
@@ -187,23 +239,42 @@ _ensure-services:
     redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
     if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
         echo "Services already healthy"
-        exit 0
-    fi
-    echo "Starting services..."
-    docker compose up -d || true
-    echo -n "Waiting for services"
-    for i in $(seq 1 40); do
-        pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
-        redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
-        if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
-            echo " ready"
-            exit 0
+    else
+        echo "Starting services..."
+        docker compose up -d || true
+        echo -n "Waiting for services"
+        ready=false
+        for i in $(seq 1 40); do
+            pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
+            redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
+            if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
+                echo " ready"
+                ready=true
+                break
+            fi
+            echo -n "."
+            sleep 3
+        done
+        if [[ "$ready" != true ]]; then
+            echo " timed out"
+            exit 1
         fi
-        echo -n "."
-        sleep 3
-    done
-    echo " timed out"
-    exit 1
+    fi
+    want_opensearch=false
+    if [[ -n "{{search}}" ]]; then
+        want_opensearch=true
+    else
+        os_url="${BUZZ_OPENSEARCH_URL:-}"
+        if [[ -z "$os_url" && -f .env ]]; then
+            os_url="$(bash -c 'set -a; source .env >/dev/null 2>&1; printf "%s" "${BUZZ_OPENSEARCH_URL:-}"')"
+        fi
+        case "${os_url%/}" in
+            http://localhost:9200|http://127.0.0.1:9200) want_opensearch=true ;;
+        esac
+    fi
+    if [[ "$want_opensearch" == true ]]; then
+        "{{justfile_directory()}}/bin/just" _ensure-opensearch
+    fi
 
 # Apply database migrations and seed the local dev community if the dev database is running
 _ensure-migrations: _ensure-services
@@ -227,52 +298,82 @@ desktop-tauri-check: _ensure-sidecar-stubs
 desktop-tauri-test: _ensure-sidecar-stubs
     cd desktop/src-tauri && cargo test --workspace
 
+# Run the desktop Tauri lib tests with the mesh-llm feature graph
+desktop-tauri-test-mesh: _ensure-sidecar-stubs
+    cargo test --manifest-path {{desktop_tauri_manifest}} --features mesh-llm --lib
+
 # Run the native terminal latency gate explicitly on a known-idle host.
 # This is intentionally excluded from shared CI: scheduler contention makes a
 # wall-clock assertion flaky, and the release profile is the shipped shape.
 desktop-terminal-performance-test:
     cargo test --manifest-path desktop/src-tauri/crates/buzz-terminal/Cargo.toml --release --test latency g3_renderer_acquire_stays_within_frame_budget -- --ignored --exact --nocapture
 
-# Verify compiled-flag behavior under both compile states (clean + capability set).
-# Runs the auto-connect and owner-only access focused tests twice with
-# independently supplied expected values; build.rs rerun-if-env-changed
-# triggers recompilation.
+# Verify compiled-flag behavior in each compile state.
+# The clean (OSS) state's full suite already runs in desktop-tauri-test, so
+# only its flag assertions run here. The internal state sets both release
+# capabilities together, as internal release packaging does, and reruns the
+# buzz_lib suite. An auto-connect-only state asserts the two capabilities stay
+# independent (a swapped build.rs variable fails it). The demo state sets only
+# the demo slug, asserts neither capability leaks on, and reruns the suite.
+# Every invocation uses --lib so each state compiles a single test harness;
+# build.rs rerun-if-env-changed triggers the recompile between states. The
+# workspace member crates and integration tests do not read these build
+# variables, so they are not rerun.
 desktop-tauri-test-compiled-flags: _ensure-sidecar-stubs
     #!/usr/bin/env bash
     set -euo pipefail
     cd desktop/src-tauri
+    unset BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY BUZZ_BUILD_DEMO_SLUG
+    unset BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY BUZZ_TEST_EXPECTED_DEMO_SLUG
+    # Run ignored assertions by name; libtest passes a filter that matches
+    # nothing, so require exactly one passing test per filter.
+    run_ignored() {
+      local out
+      out="$(cargo test --lib -- --ignored --nocapture "$@" 2>&1 | tee >(cat >&2))"
+      if ! grep -qE "^test result: ok\. $# passed;" <<<"$out"; then
+        echo "expected exactly $# ignored compiled-flag assertions to pass: $*" >&2
+        exit 1
+      fi
+    }
+    flag_tests=(compiled_flag_matches_expected compiled_policy_matches_expected)
     echo "=== Clean build (no flag) → expect false ==="
-    env -u BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY \
-      BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=false \
-      cargo test compiled_flag_matches_expected -- --ignored --nocapture
-    env -u BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY \
-      BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=false \
-      cargo test --lib
-    env -u BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY \
-      BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=false \
-      cargo test compiled_policy_matches_expected -- --ignored --nocapture
+    (
+      export BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=false
+      export BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=false
+      run_ignored "${flag_tests[@]}"
+    )
     echo "=== Internal build (flags set) → expect true ==="
-    BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY=1 \
-      BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=true \
-      cargo test compiled_flag_matches_expected -- --ignored --nocapture
-    BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY=1 \
-      BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=true \
+    (
+      export BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY=1
+      export BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY=1
+      export BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=true
+      export BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=true
+      run_ignored "${flag_tests[@]}"
       cargo test --lib
-    BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY=1 \
-      BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=true \
-      cargo test compiled_policy_matches_expected -- --ignored --nocapture
+    )
+    echo "=== Auto-connect only → capabilities stay independent ==="
+    (
+      export BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY=1
+      export BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=true
+      export BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=false
+      run_ignored "${flag_tests[@]}"
+    )
     echo "=== Maximum accepted demo name reaches Rust build validation ==="
     DEMO_CONFIG="$(node ../scripts/demo-build-config.mjs "$(printf 'x%.0s' {1..31})" /dev/null 1234567812345678)"
     DEMO_SLUG="$(node -e 'console.log(JSON.parse(process.argv[1]).slug)' "$DEMO_CONFIG")"
-    BUZZ_BUILD_DEMO_SLUG="$DEMO_SLUG" \
-      BUZZ_TEST_EXPECTED_DEMO_SLUG="$DEMO_SLUG" \
-      cargo test compiled_demo_slug_matches_expected -- --ignored --nocapture
-    BUZZ_BUILD_DEMO_SLUG="$DEMO_SLUG" cargo test --workspace
+    (
+      export BUZZ_BUILD_DEMO_SLUG="$DEMO_SLUG"
+      export BUZZ_TEST_EXPECTED_DEMO_SLUG="$DEMO_SLUG"
+      export BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=false
+      export BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY=false
+      run_ignored compiled_demo_slug_matches_expected "${flag_tests[@]}"
+      cargo test --lib
+    )
     if node ../scripts/demo-build-config.mjs "$(printf 'x%.0s' {1..32})" /dev/null 1234567812345678; then
       echo "A 32-character demo name unexpectedly passed JavaScript validation" >&2
       exit 1
     fi
-    echo "Both compiled states and the accepted/rejected demo-name boundary verified."
+    echo "All compiled states and the accepted/rejected demo-name boundary verified."
 
 # Build the full desktop Tauri app locally (unsigned, for testing)
 # Sidecar binary list must stay in sync with _ensure-sidecar-stubs above.
@@ -378,7 +479,7 @@ desktop-e2e-pre-push: _ensure-migrations
     cd {{desktop_dir}} && pnpm build:e2e && pnpm exec playwright test --only-changed=origin/main
 
 # Run all checks suitable for CI / pre-push (no infra needed)
-ci: check test-unit desktop-test desktop-build desktop-tauri-check desktop-tauri-test web-build mobile-test
+ci: check test-unit desktop-test desktop-build desktop-tauri-check desktop-tauri-test web-build
 
 # ─── Test ─────────────────────────────────────────────────────────────────────
 
@@ -392,193 +493,65 @@ test-unit:
     set -euo pipefail
     ./scripts/test-ensure-local-relay-key.sh
     if command -v cargo-nextest &>/dev/null; then
-        cargo nextest run -p buzz-core -p buzz-auth --lib
-        cargo nextest run -p buzz-audit --lib
-        # S4 cross-pod NIP-FI disconnect payload tests (infra-free).
-        cargo nextest run -p buzz-pubsub --lib -E 'test(/^conn_control::tests::nip_fi_disconnect_/)'
-        # buzz-auth NIP-FI verifier doctests. The sealed-authority
-        # `compile_fail` doctests prove the default-feature public API alone
-        # cannot forge the issuer→JWKS authority; nextest does not run
-        # doctests, hence this separate step. The verifier's regression suite
-        # lives in the in-crate `#[cfg(test)] mod tests`, so `--lib` above
-        # already runs it.
-        cargo test -p buzz-auth --doc
-        cargo nextest run -p buzz-voice --lib
-        cargo nextest run -p buzz-cli
-        # buzz-sdk builder/validation unit tests: pure event-builder and input
-        # validation (e.g. the canvas writer-discipline/skew guard and the
-        # canvas_write_survived predicate), no infra. `--lib` runs all unit
-        # tests without the rustdoc dependency-resolution flake the full-package
-        # invocation hits. Enumerated explicitly because nothing in CI runs
-        # `cargo test --workspace` — membership buys clippy/check, not tests.
-        cargo nextest run -p buzz-sdk --lib
-        # buzz-acp owns the relay-to-agent trust boundary. Run its tests here so
-        # forged relay events cannot regain a path into agent routing unnoticed.
-        cargo nextest run -p buzz-acp
-        # Exercise the real MCP server for modern and legacy clients.
-        cargo nextest run -p buzz-dev-mcp
-        # buzz-db migrator/lint tests: pure SQL-parsing unit tests (no infra).
-        # They guard the embedded-migrator invariant (the complete checked-in
-        # additive migration set; legacy cutover/backfill remains an operator
-        # script, not startup state) and the tenant-scoping lints. The
-        # Postgres-backed buzz-db tests are
-        # #[ignore]d, so --lib runs only the infra-free set. Without this gate a
-        # stray file in migrations/ or a broken lint ships green.
-        cargo nextest run -p buzz-db --lib
-        # Storage accounting crosses three crates whose focused regression
-        # suites are otherwise absent from the infra-free unit lane.
-        cargo nextest run -p buzz-media --lib \
-            -E 'test(=bucket_index::tests::bucket_snapshot_json_round_trip_preserves_community_keys)'
-        cargo nextest run -p buzz-admin \
-            -E 'test(storage_snapshot)'
-        # Multi-tenant conformance gate (buzz-conformance): the independent
-        # replay checker + golden fixtures. No infra — pure in-process trace
-        # replay — so it belongs in the unit job. Run all targets (lib + the
-        # tests/replay_fixtures.rs integration test), not just --lib.
-        cargo nextest run -p buzz-conformance
-        # Gateway unit and black-box HTTP tests are infra-free. Postgres-backed
-        # contract/race tests run in the dedicated CI job below.
-        cargo nextest run -p buzz-push-gateway
-        cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
-        # Kubernetes backend provider: the decision layers (state machine, GC
-        # planner, env precedence, naming, wire) are pure functions with a fake
-        # substrate, so they belong in the unit job. Enumerated explicitly
-        # because nothing in CI runs `cargo test --workspace` — workspace
-        # membership alone buys clippy/check, not a single executed test.
-        cargo nextest run -p buzz-backend-kubernetes
-        # Feature-flag crate coverage: run once with LaunchDarkly enabled.
-        # This includes all default tests plus the cfg(feature="launchdarkly")
-        # tests, avoiding duplicate default-only execution in the unit lane.
+        # Run every non-ignored test across the root workspace under the
+        # declarative `unit-ci` profile (.config/nextest.toml). Any new
+        # non-ignored #[test] runs in CI automatically without updating a
+        # hand-maintained allowlist here.
+        cargo nextest run --workspace --profile unit-ci
+        # Feature-gated suites that --workspace default features do not cover.
+        # buzz-feature-flags is excluded from unit-ci because --workspace
+        # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
+        cargo nextest run -p buzz-core --features http-client
         cargo nextest run -p buzz-feature-flags --features launchdarkly
-        # buzz-agent: two infra-free concerns run together by executing the
-        # whole crate (lib + integration tests), because nothing in CI runs
-        # `cargo test --workspace`, so without this stanza neither the crate's
-        # library tests nor its integration tests execute remotely.
-        #   * model-capabilities corpus (lib): the Rust half of the
-        #     cross-language drift guard. `model_capabilities.rs` embeds
-        #     scripts/model-capabilities.json + scripts/normative-corpus.json via
-        #     include_str! and replays the full locked corpus as pure in-process
-        #     tests; without it a manifest edit that diverges Rust from the
-        #     corpus ships green.
-        #   * OAuth auth coordinator (lib concurrency matrix + databricks
-        #     integration tests): lock single-flight, cooldown, cross-process
-        #     crash recovery — infra-free via a stub OIDC provider and an
-        #     injected browser opener, no network or Postgres.
-        cargo nextest run -p buzz-agent
-        # Admin API auth-boundary tests (api::admin in buzz-relay): the NIP-98
-        # duplicate-tag rejections, the Host/Origin replay-ordering causal pair,
-        # the admin.localhost origin/advertisement/canonical-URL pins, and the
-        # host-oracle/credential-first checks. These are the regression guard for
-        # the /api/admin/v1 moderation auth surface. Enumerated explicitly because
-        # nothing in CI runs `cargo test --workspace`, `just test-unit` did not
-        # enumerate `buzz-relay --lib`, and Backend Integration selects only the
-        # #[ignore]d Postgres suites — so these non-ignored tests ran in no lane
-        # and a red one could ship green (exactly how a broken admin test slipped
-        # past every gate once). Scoped to api::admin, not the whole buzz-relay
-        # --lib, because api::media has non-ignored tests that require Postgres.
-        # DB-backed api::admin tests are #[ignore]d and run in the PostgreSQL
-        # lane; the non-ignored ones reject before touching the database. Any
-        # new non-ignored test here must stay DB-free: without a database, a
-        # DB fallthrough only "passes" by waiting out the ~30s sqlx acquire
-        # timeout.
-        # The second clause adds the relay's pure authorization-decision tests:
-        # the NIP-29 channel membership grid (handlers::channel_authz), the
-        # moderation capability grid (handlers::moderation_authz), and the pure
-        # helpers in handlers::side_effects. They ran in NO lane before —
-        # `test(/^api::admin::/)` never matched them, and the PostgreSQL lane
-        # pairs `--run-ignored ignored-only` with a `postgres_tests::`
-        # default-filter — so a red one shipped green, exactly the gap the
-        # api::admin clause above was added to close.
-        # Deliberately scoped to these three modules instead of all of
-        # `handlers::`: the wider set is mostly Postgres-backed, and five of its
-        # non-postgres_tests cases only "pass" without a database by waiting out
-        # the ~30s sqlx acquire timeout, so they do not belong in the infra-free
-        # unit job either. The REQ subscription-lifecycle tests are picked by
-        # exact name for the same reason: the rest of handlers::req needs a DB.
-        # The third clause adds the NIP-FI HTTP ingress and its router/config
-        # neighbours: nip_fi_http, nip_fi_config, router, api::parse_query_tests,
-        # and the Git transport off_mode_precedence_tests. All are infra-free
-        # and finish in well under a second with no DATABASE_URL, so none wait
-        # out the sqlx acquire timeout. `--bin buzz-relay` adds main.rs's
-        # `tests::` module (JWKS refresh cadence) and `composition_tests::`
-        # (JWKS source + refresh-loop composition), which `--lib` cannot reach
-        # because they live in the binary target; the nested
-        # `tests::postgres_tests::` stays in the PostgreSQL lane.
-        cargo nextest run -p buzz-relay --lib --bin buzz-relay \
-            -E 'test(/^api::admin::/) + test(/^handlers::channel_authz::/) + test(/^handlers::moderation_authz::/) + test(/^handlers::side_effects::tests::/) + test(/^storage_sweep::tests::/) + test(/^nip_fi_core::tests::/) + test(/^nip_fi_http::tests::/) + test(/^nip_fi_config::tests::/) + test(/^readiness::tests::/) + test(/^router::tests::/) + test(/^api::parse_query_tests::/) + test(/^api::git::transport::off_mode_precedence_tests::/) + test(/^audio::join::tests::/) + test(/^audio::handler::tests::/) + test(/^nip_fi_gate::tests::/) + test(/^nip_fi_session::tests::/) + test(/^nip_fi_shadow::tests::/) + test(/^nip_fi_shadow_session::tests::/) + test(=state::tests::neither_a_confirmed_inactive_community_nor_a_failed_lookup_admits_the_socket) + test(=handlers::req::tests::timed_out_historical_read_deregisters_before_closed) + test(=handlers::req::tests::superseded_timeout_leaves_replacement_intact) + test(=handlers::req::tests::search_claim_retires_live_and_yields_to_replacement) + test(=handlers::req::tests::concurrent_claims_and_stale_teardowns_keep_the_last_owner) + test(=handlers::req::tests::timeout_closed_is_emitted_before_a_replacement_can_claim) + test(=handlers::req::tests::revoke_then_replacement_keeps_replacement_whole) + test(=handlers::req::tests::claims_after_connection_cleanup_are_refused) + test(=handlers::req::tests::dropped_terminal_frame_cancels_connection) + test(=handlers::req::tests::revoke_dropped_terminal_frame_cancels_connection) + (kind(bin) & (test(/^tests::/) + test(/^composition_tests::/) + test(/^env_filter_tests::/)) - test(/^tests::postgres_tests::/))'
-        # Note on audio::join::tests scope: the full suite is infra-free (no DB,
-        # no Redis). The infra-free audio/FI regression witnesses — bootstrap
-        # ordering barrier, CommitConfirmed arm, pending-close invisibility,
-        # abnormal-stream-close fanout, and never-ready-sink writer witnesses —
-        # are all selected by audio::join::tests and audio::handler::tests.
-        # DB-backed audio join tests use #[ignore] and run in the postgres lane.
-        # NIP-FI (S3/S4) relay witnesses: the wholly-new nip_fi_upgrade and
-        # api::nip_fi modules,
-        # the auth metrics contract module, plus the exact NIP-FI tests added,
-        # or whose assertions changed, in mixed modules (audio::room,
-        # connection, handlers::*, state). nip_fi_config and router are
-        # selected whole by the command above. Mixed modules are listed by exact
-        # name so main's unselected tests (several wait out the ~30s sqlx
-        # acquire timeout) stay out. NIP-FI tests that need Postgres live in
-        # postgres_tests and
-        # run in the PostgreSQL lane. Keep scripts/run-tests.sh in step.
-        cargo nextest run -p buzz-relay --lib -E '
-                test(/^nip_fi_upgrade::/)
-                + test(/^metrics::contract_tests::/)
-                + test(=audio::room::tests::roster_revisions_are_ordered_and_snapshot_is_authoritative)
-                + test(=connection::tests::auth_lifecycle_reconciles_every_terminal_and_never_leaks_gauge)
-                + test(=audio::room::tests::b1_pending_peer_removed_before_commit_emits_no_delta)
-                + test(=audio::room::tests::b2_commit_peer_emits_exactly_one_joined_delta_and_marks_visible)
-                + test(=audio::room::tests::b3_commit_peer_revision_is_monotone_between_concurrent_events)
-                + test(=audio::room::tests::f7a_pending_peer_excluded_from_snapshot_until_committed)
-                + test(=connection::tests::b2_cancelled_connection_event_frame_not_dispatched)
-                + test(=connection::tests::b3_expiry_denial_precedes_close_through_send_loop)
-                + test(=connection::tests::b3_root_pairing_denial_precedes_close_through_send_loop)
-                + test(=connection::tests::cancellation_during_select_with_fi_denial_routes_through_bounded_path)
-                + test(=connection::tests::cancelled_never_ready_sink_with_queued_fi_denial_exits_within_timeout)
-                + test(=connection::tests::deadline_exp_is_earliest_selects_exp)
-                + test(=connection::tests::deadline_max_connection_lifetime_is_earliest_selects_partition)
-                + test(=connection::tests::deadline_no_lifetime_returns_upstream_only)
-                + test(=connection::tests::expiry_notice_queued_on_ctrl_before_cancel)
-                + test(=connection::tests::f3_root_outer_wrapper_delivers_denial_on_bootstrap_cancellation)
-                + test(=connection::tests::f3_root_pre_built_expired_gate_terminates_connection)
-                + test(=handlers::auth::tests::b2_pre_cancelled_connection_never_becomes_authenticated)
-                + test(=handlers::auth::tests::fi_ban_check_error_emits_terminal_authorization_unavailable)
-                + test(=handlers::auth::tests::fi_root_authorization_denied_rows_emit_identical_frames)
-                + test(=handlers::auth::tests::fi_invalid_nip42_proof_emits_terminal_evidence_rejected)
-                + test(=handlers::auth::tests::handle_auth_pairing_mismatch_runs_full_root_denial_path)
-                + test(=handlers::auth::tests::shadow_root_auth_records_pairing_denial)
-                + test(=handlers::auth::tests::shadow_root_invalid_nip42_retires_without_record)
-                + test(=handlers::auth::tests::nip42_denial_class_separates_internal_failure_from_bad_evidence)
-                + test(=handlers::event::tests::fanout_access::owner_only_kinds_keep_only_the_owner)
-                + test(=handlers::event::tests::pubsub_fanout::pubsub_owner_only_kinds_reach_only_the_owner)
-                + test(=handlers::event::tests::pubsub_fanout::dispatch_owner_only_kinds_reach_only_the_owner)
-                + test(=handlers::req::tests::p1a_huddle_liveness_req_barrier_expiry_blocks_query_and_emission)
-                + test(=state::tests::f3_cancellation_during_check_terminates_socket_without_waiting_for_check)
-                + test(=state::tests::on_not_run_runs_once_on_each_deny_arm_and_never_on_admit)
-                + test(=state::tests::conn_manager_disconnect_nip_fi_ignores_unproven_connection)
-                + test(=state::tests::conn_manager_disconnect_nip_fi_is_issuer_scoped)
-                + test(=state::tests::conn_manager_disconnect_nip_fi_sets_authorization_denied_reason)
-                + test(=state::tests::nip_fi_disconnect_audio_is_issuer_scoped)
-                + test(=state::tests::nip_fi_disconnect_closes_proven_audio_socket_and_sends_policy_close_reason)
-                + test(=state::tests::nip_fi_disconnect_closes_target_audio_only_and_preserves_collocated_peer)
-                + test(=state::tests::nip_fi_disconnect_does_not_close_different_pubkey_audio_socket)
-                + test(=state::tests::nip_fi_disconnect_does_not_close_unproven_audio_socket)
-                + test(=state::tests::community_disconnect_then_nip_fi_keeps_community_deleted_reason)
-                + test(=state::tests::disconnect_community_wins_reason_losing_nip_fi_does_not_enqueue_frame)
-                + test(=state::tests::manager_disconnect_sets_reason_enqueues_frame_then_cancels)
-                + test(/^api::nip_fi::/)'
-        # ACP author-gate and queue tests protect the trust boundary between
-        # relay events and agent prompts. They are infra-free; ignored lifecycle
-        # tests remain excluded and run in their dedicated integration lanes.
-        cargo nextest run -p buzz-acp --lib
+        cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
+        # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
+        # feature; keep checking `buzz-workflow` without `reqwest` so its
+        # `#[cfg(not(feature = "reqwest"))]` arms stay compiled in CI.
+        cargo check -p buzz-workflow --lib --tests
+        # nextest does not run doctests; keep sealed-authority / CommunityTx
+        # compile_fail doctests covered here.
+        cargo test -p buzz-auth --doc
+        cargo test -p buzz-db --doc
     else
+        # Shared Huddle transport, codec, and loopback authentication regressions.
+        cargo test -p buzz-audio-client
         ./scripts/run-tests.sh unit
     fi
 
 # Run integration tests only (starts services if needed)
 test-integration:
     ./scripts/run-tests.sh integration
+
+# Run PostgreSQL-backed tests (auto-starts Docker services, including OpenSearch,
+# matching the CI PostgreSQL lane)
+[positional-arguments]
+test-postgres *ARGS: _ensure-services
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="{{justfile_directory()}}/bin:$PATH"
+    export PGHOST="${PGHOST:-localhost}"
+    export PGPORT="${PGPORT:-5432}"
+    export PGUSER="${PGUSER:-buzz}"
+    export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
+    export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
+    export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
+    export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
+    case "${BUZZ_TEST_OPENSEARCH_URL%/}" in
+        http://localhost:9200|http://127.0.0.1:9200)
+            "{{justfile_directory()}}/bin/just" _ensure-opensearch
+            ;;
+    esac
+    ./scripts/postgres-test-run.sh "$@"
+
+# Run search integration tests (Postgres FTS + OpenSearch; auto-starts Postgres and OpenSearch)
+[positional-arguments]
+test-search *ARGS:
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-search --tests "$@"
+
+# Enforce-mode upload/publication/read journey (requires PostgreSQL and Redis).
+# Uses the isolated PostgreSQL runner, including CLI edits and the target index.
+test-media-access:
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-relay -p buzz-db --lib -E 'test(/^api::media_access_postgres_tests::/) | test(effective_edit_uses_target_index) | test(historical_edit_preflight)'
 
 # Regenerate the model-capability normative corpus from the production Rust
 # resolver. The corpus is a golden snapshot, never hand-edited: this runs the
@@ -655,9 +628,17 @@ relay: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     cargo run -p buzz-relay
 
 # Post one root + N replies (and a few reactions) to the local dev relay, for eyeballing long threads
@@ -669,9 +650,17 @@ relay-web: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     [[ -d node_modules ]] || pnpm install
     pnpm -C web build
     BUZZ_WEB_DIR=./web/dist cargo run -p buzz-relay
@@ -688,13 +677,24 @@ admin: bootstrap _ensure-migrations
     pnpm -C admin-web build
     export BUZZ_ADMIN_HOST="${BUZZ_ADMIN_HOST:-admin.localhost:3000}"
     export BUZZ_ADMIN_WEB_DIR="${BUZZ_ADMIN_WEB_DIR:-{{justfile_directory()}}/admin-web/dist}"
-    # Default to disabled auth locally: localhost is the network boundary and a
-    # NIP-07 signer extension can't be assumed in dev. Override per run with
-    # BUZZ_ADMIN_AUTH=nip98 (plus RELAY_OPERATOR_PUBKEYS or RELAY_OWNER_PUBKEY)
-    # to exercise the authenticated path.
+    # Default to disabled auth locally: a NIP-07 signer extension can't be
+    # assumed in dev. Disabled mode serves every moderation read (reports,
+    # feedback, restrictions, community directory, member profiles, any stored
+    # message by ID) to anyone who can reach the relay port and refuses writes
+    # and staffing, so it binds the relay to 127.0.0.1 (port from .env)
+    # unless the mode is exactly nip98: a padded or misspelled value stays
+    # local. Override per run with BUZZ_ADMIN_AUTH=nip98 (plus
+    # RELAY_OPERATOR_PUBKEYS or RELAY_OWNER_PUBKEY) to exercise the
+    # authenticated path; that keeps BUZZ_BIND_ADDR as configured.
     export BUZZ_ADMIN_AUTH="${BUZZ_ADMIN_AUTH:-disabled}"
+    if [[ "$BUZZ_ADMIN_AUTH" != nip98 ]]; then
+        bind_addr="${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
+        relay_port="${bind_addr##*:}"; [[ -n "$relay_port" ]] || relay_port=3000
+        export BUZZ_BIND_ADDR="127.0.0.1:${relay_port}"
+    fi
     echo "Admin dashboard: http://${BUZZ_ADMIN_HOST}/reports"
     echo "Auth mode: ${BUZZ_ADMIN_AUTH} (set BUZZ_ADMIN_AUTH=nip98 to require a signed operator)"
+    echo "Relay bind: ${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
     cargo run -p buzz-relay
 
 # Seed deterministic reports and product feedback for local admin dashboard review
@@ -713,9 +713,17 @@ admin-check: fmt-check
 relay-release: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     cargo run -p buzz-relay --release
 
 
@@ -724,9 +732,17 @@ dev *ARGS: bootstrap _ensure-sidecar-stubs _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     bind_addr="${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
     relay_port="${bind_addr##*:}"; [[ -n "$relay_port" ]] || relay_port=3000
     health_port="${BUZZ_HEALTH_PORT:-8080}"
@@ -839,7 +855,7 @@ staging *ARGS: bootstrap _ensure-sidecar-stubs
         chmod +x "desktop/src-tauri/binaries/${bin}-${TARGET}"
     done
     cd {{desktop_dir}}
-    export BUZZ_RELAY_URL="wss://buzz.test.blockstaging.build"
+    export BUZZ_RELAY_URL="wss://buzz.block.builderlabstaging.xyz"
     source ../scripts/instance-env.sh
     # Ctrl+C kills the Tauri app before its in-process sweep finishes, leaking
     # agent workers. Reap this instance's agents on exit as a backstop.
@@ -926,76 +942,6 @@ web-build:
 # Run web browser smoke tests
 web-e2e-smoke:
     cd {{web_dir}} && pnpm test:e2e:smoke
-
-# ─── Mobile ──────────────────────────────────────────────────────────────────
-
-mobile_dir := "mobile"
-
-# Install mobile Flutter dependencies
-mobile-install:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter pub get
-
-# Format all Dart code
-mobile-fmt:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format .
-
-# Fix mobile formatting and run analysis
-mobile-fix:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format . && flutter analyze
-
-# Run mobile lint and format checks
-mobile-check:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format --output=none --set-exit-if-changed . && flutter analyze
-
-# Run mobile tests
-mobile-test:
-    /bin/bash ./scripts/test-mobile-gateway-recipes.sh
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter test --dart-define=BUZZ_PUSH_GATEWAY_URL=https://push.example
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter test test/shared/push/push_unconfigured_build_test.dart
-
-# Regenerate the emoji dataset asset from desktop's emoji-mart install.
-# Output is committed — rerun after bumping @emoji-mart/data.
-mobile-emoji-data:
-    node {{mobile_dir}}/scripts/generate-emoji-data.mjs
-
-# Compile an unsigned Android debug APK (worktree-aware debug identity)
-mobile-build-android:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ./scripts/mobile-worktree-overrides.sh
-    set -- build apk --debug --no-pub
-    if [[ -n "${BUZZ_PUSH_GATEWAY_URL:-}" ]]; then
-        set -- "$@" --dart-define="BUZZ_PUSH_GATEWAY_URL=${BUZZ_PUSH_GATEWAY_URL}"
-    fi
-    unset GIT_DIR GIT_WORK_TREE
-    cd {{mobile_dir}}
-    flutter "$@"
-
-# Run the mobile app on iOS simulator (worktree-aware debug identity)
-mobile-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if ! pgrep -x Simulator &>/dev/null; then
-        open -a Simulator
-        sleep 3
-    fi
-    ./scripts/mobile-worktree-overrides.sh
-    gateway_url="${BUZZ_PUSH_GATEWAY_URL:-}"
-    overrides_file="{{mobile_dir}}/ios/Flutter/AppOverrides.xcconfig"
-    if [[ -z "$gateway_url" && -f "$overrides_file" ]]; then
-        gateway_url="$(sed -nE 's/^[[:space:]]*BUZZ_PUSH_GATEWAY_URL[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$overrides_file" | tail -n 1 | sed 's/\$()//g')"
-    fi
-    set -- run
-    if [[ -n "$gateway_url" ]]; then
-        set -- "$@" --dart-define="BUZZ_PUSH_GATEWAY_URL=${gateway_url}"
-    fi
-    cd {{mobile_dir}}
-    unset GIT_DIR GIT_WORK_TREE
-    flutter "$@"
-
-# Uninstall stale worktree-suffixed Buzz debug installs (production apps kept)
-mobile-clean:
-    ./scripts/mobile-worktree-clean.sh
 
 # ─── Database ─────────────────────────────────────────────────────────────────
 
@@ -1098,8 +1044,7 @@ release-relay *ARGS:
     fi
     just _release-pr relay "$VERSION"
 
-# Shared release-PR engine for desktop and relay. Mobile publishes immutable
-# candidate tags directly from remote main instead of using metadata-only PRs.
+# Shared release-PR engine for desktop and relay.
 _release-pr lane version:
     #!/usr/bin/env bash
     set -euo pipefail

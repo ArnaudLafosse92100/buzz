@@ -7,21 +7,20 @@
 //! (for example a delete whose event the first attempt already removed)
 //! replays instead of failing.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     Json,
 };
 use buzz_db::relay_admin_actions::{AdminActionRecord, DirectActionInput, DirectClaim};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::auth::{
-    admin_role_str, authorize, lookup_admin_principal, require_mutation_principal, AdminRole,
-};
+use super::auth::{admin_role_str, authorize_write, lookup_admin_principal, AdminRole};
 use super::error::ApiError;
 use super::{compute_timeout_until, decode_hex_pubkey, CommunityQuery};
 use crate::handlers::report_resolution::{drive_direct_action, ResolutionError};
@@ -42,37 +41,79 @@ enum Kind {
     Delete,
 }
 
+#[allow(clippy::too_many_arguments)] // one Axum extractor per argument
 pub(super) async fn ban(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(target): Path<String>,
     Query(q): Query<CommunityQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    direct_action(state, uri, headers, Kind::Ban, target, q, body).await
+    direct_action(
+        state,
+        slot,
+        method,
+        uri,
+        headers,
+        Kind::Ban,
+        target,
+        q,
+        body,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)] // one Axum extractor per argument
 pub(super) async fn timeout(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(target): Path<String>,
     Query(q): Query<CommunityQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    direct_action(state, uri, headers, Kind::Timeout, target, q, body).await
+    direct_action(
+        state,
+        slot,
+        method,
+        uri,
+        headers,
+        Kind::Timeout,
+        target,
+        q,
+        body,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)] // one Axum extractor per argument
 pub(super) async fn delete_event(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(target): Path<String>,
     Query(q): Query<CommunityQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    direct_action(state, uri, headers, Kind::Delete, target, q, body).await
+    direct_action(
+        state,
+        slot,
+        method,
+        uri,
+        headers,
+        Kind::Delete,
+        target,
+        q,
+        body,
+    )
+    .await
 }
 
 /// 409 `target_is_staff` when `target` is on the effective staff roster
@@ -101,6 +142,8 @@ pub(super) fn enforcement_failed(action_id: Uuid, error: &str) -> ApiError {
 #[allow(clippy::too_many_arguments)]
 async fn direct_action(
     state: Arc<AppState>,
+    slot: crate::access::AccessSlot,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
     kind: Kind,
@@ -108,24 +151,21 @@ async fn direct_action(
     q: CommunityQuery,
     body_bytes: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let path = uri
-        .path_and_query()
-        .map_or_else(|| uri.path(), |pq| pq.as_str());
-    let principal = require_mutation_principal(
-        authorize(&state, &headers, path, "POST", Some(&body_bytes)).await?,
-    )?;
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
+        .await?
+        .act(&slot)?;
     let body: DirectBody = serde_json::from_slice(&body_bytes)
         .map_err(|_| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
     let target = decode_hex_pubkey(&target_hex)?;
     let host = buzz_core::tenant::validate_community_host(&q.community_host)
         .map_err(|msg| ApiError::bad_request("invalid_community_host", msg))?;
-    let tenant = match crate::tenant::bind_community(&state.db, &host).await {
+    let tenant = match crate::tenant::bind_community(&*state, &host).await {
         Ok(t) => t,
         Err(crate::tenant::BindError::UnmappedHost) => {
             return Err(ApiError::bad_request(
                 "unknown_community_host",
                 "no community is served at this host",
-            ))
+            ));
         }
         Err(crate::tenant::BindError::Lookup(_)) => return Err(ApiError::internal()),
     };
@@ -135,14 +175,14 @@ async fn direct_action(
             return Err(ApiError::bad_request(
                 "invalid_expiration",
                 "expirationSecs is required",
-            ))
+            ));
         }
         (_, None) => None,
         (_, Some(_)) => {
             return Err(ApiError::bad_request(
                 "invalid_expiration",
                 "expirationSecs is only valid for timeout",
-            ))
+            ));
         }
     };
     let (action, event_target, pubkey_target) = match kind {
@@ -170,7 +210,11 @@ async fn direct_action(
     };
 
     // Fast path: an accepted request replays (or conflicts) without re-validating.
-    if let Some(claim) = state.db.find_direct_action(&input).await? {
+    if let Some(claim) = state
+        .db
+        .find_direct_action(Scope::Home(input.community_id), &input)
+        .await?
+    {
         return drive(&state, &tenant, claim).await;
     }
 
@@ -186,7 +230,7 @@ async fn direct_action(
             Kind::Delete => {
                 let event = state
                     .db
-                    .get_event_by_id(tenant.community(), &target)
+                    .get_event_by_id(Scope::Community(tenant.community()), &target)
                     .await?
                     .ok_or(ApiError {
                         status: StatusCode::NOT_FOUND,
@@ -209,10 +253,14 @@ async fn direct_action(
     let (author, channel, until) = match validated {
         Ok(v) => v,
         Err(e) => {
-            return match state.db.find_direct_action(&input).await? {
+            return match state
+                .db
+                .find_direct_action(Scope::Home(input.community_id), &input)
+                .await?
+            {
                 Some(claim) => drive(&state, &tenant, claim).await,
                 None => Err(e),
-            }
+            };
         }
     };
     if author.is_some() {
@@ -221,7 +269,10 @@ async fn direct_action(
     input.channel_id = channel;
     input.timeout_until = until;
 
-    let claim = state.db.claim_direct_action(&input).await?;
+    let claim = state
+        .db
+        .claim_direct_action(Scope::Home(input.community_id), &input)
+        .await?;
     drive(&state, &tenant, claim).await
 }
 
@@ -238,7 +289,7 @@ async fn drive(
                 status: StatusCode::CONFLICT,
                 code: "request_id_conflict",
                 message: "requestId was already used for a different action".into(),
-            })
+            });
         }
     };
     let body = |status: &str| {

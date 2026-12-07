@@ -301,6 +301,25 @@ fn duplicate_channel_rejection_is_ensure_success_only() {
     ));
 }
 
+#[test]
+fn permanent_starter_rejection_matches_only_the_relay_refusals() {
+    assert!(is_permanent_starter_rejection(
+        "relay returned 400 Bad Request: invalid: an open channel named \"General\" already exists"
+    ));
+    assert!(is_permanent_starter_rejection(
+        "relay returned 400 Bad Request: invalid: channel is archived"
+    ));
+    assert!(!is_permanent_starter_rejection(
+        "relay rejected event: duplicate: channel already exists"
+    ));
+    assert!(!is_permanent_starter_rejection(
+        "relay returned 400 Bad Request: invalid: channel name too long"
+    ));
+    assert!(!is_permanent_starter_rejection(
+        "invalid: an open channel named \"general\" already exists"
+    ));
+}
+
 // ── compute_channels_hash ─────────────────────────────────────────────────────
 
 fn make_channel(id: &str, name: &str, last_message_at: Option<String>) -> ChannelInfo {
@@ -501,13 +520,19 @@ fn active_custom_channels_prevent_starter_channel_reseeding() {
         ttl_deadline: None,
     };
 
-    assert!(!has_active_non_starter_channel(&[starter]));
-    assert!(has_active_non_starter_channel(std::slice::from_ref(
-        &custom
-    )));
+    assert!(!has_active_non_starter_channel(&[starter], &[]));
+    assert!(has_active_non_starter_channel(
+        std::slice::from_ref(&custom),
+        &[]
+    ));
+    // A renamed starter keeps its deterministic id and stays a starter.
+    assert!(!has_active_non_starter_channel(
+        std::slice::from_ref(&custom),
+        &[custom.id.clone()]
+    ));
 
     custom.archived_at = Some("2026-07-27T00:00:00Z".to_string());
-    assert!(!has_active_non_starter_channel(&[custom]));
+    assert!(!has_active_non_starter_channel(&[custom], &[]));
 }
 
 #[test]
