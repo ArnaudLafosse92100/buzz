@@ -382,7 +382,7 @@ async function expectStarterChannels(page: Page) {
 
 /**
  * This fork removed the built-in starter team: the private Welcome channel is
- * seeded without managed agents (personas come from the OpenConfig roster).
+ * seeded without managed agents (agents are created by the owner, e.g. Claude).
  */
 async function expectWelcomeGuideIntro(
   page: Page,
